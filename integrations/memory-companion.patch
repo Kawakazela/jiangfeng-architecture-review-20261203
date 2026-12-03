@@ -1,0 +1,110 @@
+diff --git a/core/service.py b/core/service.py
+--- a/core/service.py
++++ b/core/service.py
+@@ -85 +85 @@
+-from .turn_signal import analyze_turn_signal, message_terms
++from .turn_signal import analyze_turn_signal, is_negation_correction, message_terms
+@@ -716,0 +717,3 @@
++            return
++        if getattr(event, "get_extra", None) and event.get_extra("_companion_v2_numbered_reminder"):
++            remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
+@@ -1220,0 +1224,2 @@
++        if getattr(event, "get_extra", None) and event.get_extra("_companion_v2_numbered_reminder"):
++            return
+@@ -7539,0 +7545,15 @@
++        turn_signal = analyze_turn_signal(ctx.message_text)
++        if ctx.scope == "private":
++            native_reminder = event is not None and event.get_extra("_companion_v2_native_reminder_route")
++            core = event.get_extra("_companion_v2_core_reply_context") if event is not None else None
++            activity = core.get("_schedule_activity") if isinstance(core, dict) else None
++            reason = "native_reminder" if native_reminder else turn_signal.reason
++            if activity and clean_text(activity[0], 1200) == clean_text(ctx.message_text, 1200):
++                reason = "casual_schedule_activity"
++            if reason in ("native_reminder", "expressive_reaction", "casual_schedule_activity"):
++                self._mark_memory_companion_injection_state(
++                    event, req, injected=False, conversation_memory=False, slot_map={}
++                )
++                logger.info("[MemoryCompanion] 跳过旧长期记忆注入: session=%s reason=%s",
++                            ctx.session_id, reason)
++                return
+@@ -7542 +7562,2 @@
+-        _cache_ttl = self.config.float("injection_cache_ttl_seconds", 0.0)
++        bound_short_answer = self._has_bound_private_answer(event, ctx)
++        _cache_ttl = 0.0 if bound_short_answer else self.config.float("injection_cache_ttl_seconds", 0.0)
+@@ -7590 +7610,0 @@
+-        turn_signal = analyze_turn_signal(ctx.message_text)
+@@ -7640,0 +7661 @@
++            bound_short_answer=bound_short_answer,
+@@ -8350,0 +8372,10 @@
++    @staticmethod
++    def _has_bound_private_answer(event: Any, ctx: SessionContext) -> bool:
++        get_extra = getattr(event, "get_extra", None)
++        if ctx.scope != "private" or not callable(get_extra):
++            return False
++        core = get_extra("_companion_v2_core_reply_context")
++        anchor = core.get("_short_reply_anchor") if isinstance(core, dict) else None
++        return (isinstance(anchor, dict) and anchor.get("slot") in {"出门时间", "到达时间", "转车等待时间"}
++                and clean_text(anchor.get("answer"), 1200) == clean_text(ctx.message_text, 1200))
++
+@@ -8359,0 +8391 @@
++        bound_short_answer: bool = False,
+@@ -8360,0 +8393,8 @@
++        if bound_short_answer:
++            return MemoryRouteDecision(
++                layer="short_context_followup",
++                query_mode="current_message",
++                allow_contextual_expansion=False,
++                suppress_long_memory=True,
++                suppress_reason="companion_bound_short_answer",
++            )
+@@ -8396 +8436,3 @@
+-        if recent_context_request and not explicit_memory:
++        if recent_context_request and not explicit_memory and not (
++            correction and "？" not in text and "?" not in text
++        ):
+@@ -8910,2 +8951,0 @@
+-            "不是",
+-            "不对",
+@@ -8920 +8960 @@
+-        if any(marker in compact for marker in correction_markers):
++        if is_negation_correction(compact) or any(marker in compact for marker in correction_markers):
+@@ -9996 +10036 @@
+-            "不是", "不对", "错了", "记错", "不是这样", "应该是", "其实是", "我说的是",
++            "错了", "记错", "不是这样", "应该是", "其实是", "我说的是",
+@@ -10026 +10066 @@
+-            "对", "是的", "没错", "嗯嗯", "就是这个", "你记得", "你还记得", "确实",
++            "是的", "没错", "嗯嗯", "就是这个", "你记得", "你还记得", "确实",
+@@ -10030 +10070 @@
+-        if any(marker in compact for marker in correction_markers):
++        if is_negation_correction(compact) or any(marker in compact for marker in correction_markers):
+@@ -10042 +10082,4 @@
+-        if any(marker in compact for marker in accepted_markers) and len(compact) <= 40:
++        if len(compact) <= 40 and (
++            re.fullmatch(r"对+(?:呀|啊|呢|哦|吧)?[。！？!?…]*", compact)
++            or any(marker in compact for marker in accepted_markers)
++        ):
+diff --git a/core/turn_signal.py b/core/turn_signal.py
+--- a/core/turn_signal.py
++++ b/core/turn_signal.py
+@@ -70,0 +71 @@
++    "没错",
+@@ -91 +91,0 @@
+-    "没错",
+@@ -99 +98,0 @@
+-    "不对劲",
+@@ -376,0 +376,3 @@
++    if re.fullmatch(r"(?:哈|呵|嘿|嘻|喵){1,12}", compact):
++        return TurnSignal(kind="reaction", low_information=True, reason="expressive_reaction",
++                          terms=terms, emotional_tone="playful", intimacy_level=intimacy_level)
+@@ -463,0 +466,11 @@
++def is_negation_correction(compact: str) -> bool:
++    """Recognize a standalone objection or an explicit replacement."""
++    return bool(
++        compact.rstrip("。！？!?…") in CORRECTION_TOKENS
++        or re.match(r"^(?:不是|不对)[，,:：]", compact)
++        or re.match(r"^不是(?:这个|这样|那个|那样|这回事)(?=$|[，,。！？!?])", compact)
++        or re.search(r"不是(?!很|太|特别|十分)[^，,。！？!?]{1,36}"
++                     r"(?:[，,]是|[，,]?而是)(?!因为)[^，,。！？!?]", compact)
++    )
++
++

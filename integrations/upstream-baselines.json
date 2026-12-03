@@ -1,0 +1,190 @@
+[
+  {
+    "component": "private-companion",
+    "upstream": "https://github.com/menglimi/astrbot_plugin_private_companion",
+    "tag": "v7.1.14",
+    "commit": "762883f65deea03bc631bb114504ccbc44be8146",
+    "patch": "integrations/private-companion.patch",
+    "files": [
+      {
+        "path": "astrbot_host/bilibili_interest.py",
+        "kind": "added"
+      },
+      {
+        "path": "astrbot_host/core_reply.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/core_reply_cleanup.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/core_reply_closed_turn.py",
+        "kind": "added"
+      },
+      {
+        "path": "astrbot_host/core_reply_context.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/core_reply_model_history.py",
+        "kind": "added"
+      },
+      {
+        "path": "astrbot_host/core_reply_perception.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/core_reply_proactive_history.py",
+        "kind": "added"
+      },
+      {
+        "path": "astrbot_host/core_reply_receipt_delivery.py",
+        "kind": "added"
+      },
+      {
+        "path": "astrbot_host/core_reply_reminders.py",
+        "kind": "added"
+      },
+      {
+        "path": "astrbot_host/core_reply_segmentation.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/core_reply_tools.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/core_reply_turn_gate.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/external_memory.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/multi_controller.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/multi_session.py",
+        "kind": "modified"
+      },
+      {
+        "path": "astrbot_host/private_topic_context.py",
+        "kind": "added"
+      },
+      {
+        "path": "companion_v2/adapters/astrbot/model_wire.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/adapters/astrbot/provider.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/conversation/content/authoring.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/conversation/dated_private_history.py",
+        "kind": "added"
+      },
+      {
+        "path": "companion_v2/conversation/native_history.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/conversation/native_observations.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/conversation/private_reply_context.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/conversation/short_reply_anchor.py",
+        "kind": "added"
+      },
+      {
+        "path": "companion_v2/conversation/state_context.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/conversation/style_context.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/delivery/history.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/identity_policy/object_access.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/memory/numbered_reminders.py",
+        "kind": "added"
+      },
+      {
+        "path": "companion_v2/memory/recall_objects.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/memory/time_intent.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/proactive/budget.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/proactive/interest_sources.py",
+        "kind": "added"
+      },
+      {
+        "path": "companion_v2/proactive/prompts.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/proactive/scheduling.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/proactive/service.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/role_work/state/service.py",
+        "kind": "modified"
+      },
+      {
+        "path": "companion_v2/storage/native_conversation_schema.py",
+        "kind": "modified"
+      },
+      {
+        "path": "main.py",
+        "kind": "modified"
+      }
+    ],
+    "baseline": "Source at the public tag, with line endings normalized"
+  },
+  {
+    "component": "memory-companion",
+    "upstream": "https://github.com/menglimi/astrbot_plugin_memory_companion",
+    "tag": "v1.10.5",
+    "commit": "7a270cac826d141f1353020bfb031b4acfb9ccf4",
+    "patch": "integrations/memory-companion.patch",
+    "files": [
+      {
+        "path": "core/service.py",
+        "kind": "modified"
+      },
+      {
+        "path": "core/turn_signal.py",
+        "kind": "modified"
+      }
+    ],
+    "baseline": "Source at the public tag, with line endings normalized"
+  }
+]

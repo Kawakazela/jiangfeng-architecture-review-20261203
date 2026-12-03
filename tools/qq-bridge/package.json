@@ -1,0 +1,15 @@
+﻿{
+  "name": "@local/qq-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "QQ (SnowLuma + OneBot v11) bridge for DeepSeek Harness: chat with the agent from QQ.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test \"test/**/*.test.mjs\""
+  }
+}
+

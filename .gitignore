@@ -1,0 +1,11 @@
+.env
+.env.*
+**/__pycache__/
+**/node_modules/
+**/config.json
+**/cmd_config.json
+**/plugin_data/
+**/chrome-profile/
+**/*.sqlite*
+**/*.db
+**/*.log

@@ -1,0 +1,17 @@
+{
+  "owner_qq": {
+    "description": "允许使用这些知识库工具的私聊 QQ 账号",
+    "type": "string",
+    "default": ""
+  },
+  "scope_id": {
+    "description": "茳风正式知识库的 PowerContext Scope ID",
+    "type": "string",
+    "default": ""
+  },
+  "q7_enabled": {
+    "description": "启用 Q7 自主学习后台任务，每天北京时间 03:40 运行",
+    "type": "bool",
+    "default": false
+  }
+}

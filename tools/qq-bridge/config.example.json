@@ -1,0 +1,25 @@
+{
+  "onebot": {
+    "wsUrl": "ws://127.0.0.1:3001",
+    "accessToken": "",
+    "authMode": "auto",
+    "connectTimeoutMs": 8000
+  },
+  "dsh": {
+    "profile": "sdk",
+    "provider": "deepseek-account",
+    "model": "deepseek-flash",
+    "reasoningEffort": "low",
+    "turnTimeoutMs": 240000,
+    "turnRetries": 2
+  },
+  "policy": {
+    "privateAllow": [],
+    "groupRequireMention": true,
+    "groupPrefix": "/ai ",
+    "ownerId": ""
+  },
+  "log": {
+    "level": "info"
+  }
+}

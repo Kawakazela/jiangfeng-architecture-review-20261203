@@ -1,0 +1,2960 @@
+diff --git a/astrbot_host/bilibili_interest.py b/astrbot_host/bilibili_interest.py
+new file mode 100644
+--- /dev/null
++++ b/astrbot_host/bilibili_interest.py
+@@ -0,0 +1,88 @@
++"""Read public Bilibili search candidates and uploader descriptions."""
++
++import asyncio
++import json
++import re
++from urllib.parse import urlsplit
++
++import aiohttp
++from astrbot.api import logger
++from astrbot.core.tools.web_search_tools import _anysearch_search
++
++from companion_v2.execution.models import digest
++
++
++QUERIES = (
++    ("古籍修复", ("古籍", "修复")),
++    ("纸质档案 修裱", ("档案", "修裱")),
++    ("旧照片 玻璃底片", ("玻璃", "底片")),
++    ("古籍装帧 线装", ("古籍", "装帧")),
++)
++VIDEO_PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10})/?\Z")
++PUBLIC_HOSTS = {"www.bilibili.com", "m.bilibili.com", "bilibili.com"}
++PAGE_LIMIT = 1_048_576
++
++
++def video_id(url):
++    parts = urlsplit(url)
++    match = VIDEO_PATH.fullmatch(parts.path)
++    if parts.scheme == "https" and parts.netloc in PUBLIC_HOSTS and match:
++        return match[1]
++    return None
++
++
++def video_description(page, identifier, keyword, terms):
++    marker = re.search(r"window\.__INITIAL_STATE__\s*=\s*", page)
++    if marker is None:
++        return None
++    try:
++        state, _ = json.JSONDecoder().raw_decode(page, marker.end())
++        data = state["videoData"]
++        source_id, title, description, author = data["bvid"], data["title"], data["desc"], data["owner"]["name"]
++    except (ValueError, TypeError, KeyError):
++        return None
++    if source_id != identifier or not all(isinstance(x, str) and x.strip() for x in (title, description, author)):
++        return None
++    title, description, author = (" ".join(x.split()) for x in (title, description, author))
++    if len(description) < 18 or not all(term in title + description[:500] for term in terms):
++        return None
++    return {"title": title[:160], "publisher": author[:100], "video_description": description[:420],
++            "url": f"https://www.bilibili.com/video/{identifier}/", "keyword": keyword}
++
++
++async def search_bilibili_interest(seed, seen_url_hashes):
++    # Only role keywords become search queries. The public endpoint receives no
++    # conversation, platform account, credentials, or role snapshots.
++    ranked = sorted(QUERIES, key=lambda query: digest([seed, query[0]]))
++    topics = (ranked[0], QUERIES[0]) if ranked[0] != QUERIES[0] else ranked[:2]
++    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6),
++            headers={"User-Agent": "Mozilla/5.0"}, cookie_jar=aiohttp.DummyCookieJar()) as session:
++        for keyword, terms in topics:
++            try:
++                async with asyncio.timeout(8):
++                    matches = await _anysearch_search({}, {
++                        "query": "site:www.bilibili.com/video " + keyword, "max_results": 10, "format": "json"})
++            except Exception as error:
++                # The AstrBot search port reports business failures as Exception.
++                logger.info("[CompanionV2] Bilibili public search unavailable error_type=%s", type(error).__name__)
++                continue
++            candidates = [video_id(result.url) for result in matches
++                          if all(term in result.title for term in terms)]
++            for identifier in tuple(dict.fromkeys(
++                    item for item in candidates if item and digest(f"https://www.bilibili.com/video/{item}/") not in seen_url_hashes))[:3]:
++                url = f"https://www.bilibili.com/video/{identifier}/"
++                try:
++                    async with session.get(url, allow_redirects=False) as response:
++                        if response.status != 200:
++                            continue
++                        body = bytearray()
++                        async for chunk in response.content.iter_chunked(65536):
++                            body.extend(chunk)
++                            if len(body) > PAGE_LIMIT:
++                                break
++                except (aiohttp.ClientError, TimeoutError):
++                    continue
++                if len(body) <= PAGE_LIMIT and (result := video_description(
++                        body.decode("utf-8", errors="replace"), identifier, keyword, terms)):
++                    return result
++    return None
+diff --git a/astrbot_host/core_reply.py b/astrbot_host/core_reply.py
+--- a/astrbot_host/core_reply.py
++++ b/astrbot_host/core_reply.py
+@@ -244,5 +244,20 @@
+-                except BaseException:
+-                    state["send_unknown"] += 1
+-                    notify_delivery("unknown")
+-                    observe_core_behavior_delivery(event, part, "unknown")
+-                    raise
++                except BaseException as error:
++                    from .core_reply_receipt_delivery import reconcile_forget_confirmation
++                    try:
++                        recovery = await reconcile_forget_confirmation(event, state, part, error)
++                        if recovery == "retry":
++                            await authorize_delivery()
++                            state["send_failed"] += 1
++                            notify_delivery("failed")
++                            observe_core_behavior_delivery(event, part, "failed")
++                            state["send_attempts"] += 1
++                            notify_delivery("started")
++                            observe_core_behavior_delivery(event, part, "started")
++                            result = await state["_original_send"](wire, *args, **kwargs)
++                        elif recovery != "confirmed":
++                            raise
++                    except BaseException:
++                        state["send_unknown"] += 1
++                        notify_delivery("unknown")
++                        observe_core_behavior_delivery(event, part, "unknown")
++                        raise
+diff --git a/astrbot_host/core_reply_cleanup.py b/astrbot_host/core_reply_cleanup.py
+--- a/astrbot_host/core_reply_cleanup.py
++++ b/astrbot_host/core_reply_cleanup.py
+@@ -1 +1 @@
+-"""在回复进入发送链路前，只清理“整段一模一样”的自重复。
++"""Clean repeated prose and validate replies anchored by active sleep.
+@@ -13,0 +14 @@
++import logging
+@@ -14,0 +16,5 @@
++
++from companion_v2.conversation.short_reply_anchor import grounded_short_reply
++from .core_reply_closed_turn import plain_assistant_reply
++
++logger = logging.getLogger(__name__)
+@@ -21,0 +28,62 @@
++_ACTIVE_REST = re.compile(
++    r"(?:[嗯哦啊]+[，,]\s*)?(?:我)?(?:还(?:在)?|正在|在)?(?:休息|歇着|睡觉|睡着|睡|补觉)"
++    r"(?:呢|呀|啊)?[。！!]?(?=$|[，,。！？!?；;\s])"
++)
++
++
++def grounded_sleep_status(text):
++    """Retain a current rest description from a reply backed by active sleep."""
++    text = text.strip()
++    match = _ACTIVE_REST.match(text)
++    if not match:
++        return "在歇着呢。"
++    state = match.group()
++    if match.end() == len(text) or state.endswith(("。", "！", "!")):
++        return state
++    return state + "。"
++
++
++def ground_sleep_response(response, prepared):
++    if not prepared or not prepared.get("sleep_status_reply") or not plain_assistant_reply(response):
++        return
++    text = response.completion_text
++    grounded = grounded_sleep_status(text)
++    if grounded != text:
++        response.completion_text = grounded
++        logger.info("[CompanionV2] 私聊近况按本轮睡眠记录校验 turn_id=%s", prepared["turn_id"])
++
++
++def ground_short_reply_response(response, anchor, turn_id):
++    if not anchor or not plain_assistant_reply(response):
++        return
++    text = response.completion_text
++    grounded = grounded_short_reply(text, anchor)
++    if grounded != text:
++        response.completion_text = grounded
++        logger.info("[CompanionV2] 私聊短答按已送达问题校验 turn_id=%s slot=%s", turn_id, anchor["slot"])
++
++
++_MEMORY_ACK = re.compile(
++    r"(?:这(?:个|条)\s*)?我?(?:已经|先|这就)?记(?:下(?:来)?|住|着|好)了[啊呀哦呢]?"
++    r"|我?(?:先|就|会)记(?:着|住|下(?:来)?)[啊呀哦呢吧]?"
++)
++_ACK_BOUNDARY = re.compile(r"([，,。！？!?；;\n])")
++
++
++def without_unbacked_memory_ack(text):
++    """Remove a standalone memory confirmation when useful conversation remains."""
++    parts = _ACK_BOUNDARY.split(text.strip())
++    kept = []
++    removed = False
++    for index in range(0, len(parts), 2):
++        clause = parts[index]
++        stop = parts[index + 1] if index + 1 < len(parts) else ""
++        if _MEMORY_ACK.fullmatch(clause.strip()):
++            removed = True
++            if stop in ("。", "！", "!", "？", "?") and kept and kept[-1] in ("，", ","):
++                kept[-1] = stop
++        elif clause.strip():
++            kept.extend((clause, stop))
++    if not removed or all(clause.strip() in ("嗯", "哦", "行", "好", "啊") for clause in kept[::2]):
++        return text
++    return "".join(kept).strip().rstrip("，,；;")
+diff --git a/astrbot_host/core_reply_closed_turn.py b/astrbot_host/core_reply_closed_turn.py
+new file mode 100644
+--- /dev/null
++++ b/astrbot_host/core_reply_closed_turn.py
+@@ -0,0 +1,137 @@
++"""Trim an unasked reminder when a settled private turn already has a reply."""
++
++from difflib import SequenceMatcher
++import re
++
++from astrbot.core.message.components import Plain
++from companion_v2.adapters.astrbot.native import NativeConversationInput
++from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
++from .core_reply import CORE_REPLY_CONTEXT_EXTRA
++
++_COMPLETED = re.compile(
++    r"(?:已经|总算|终于).{0,20}(?:装回去|装好(?:盒|箱)?|换好盆|整理好|接上|弄好|修好|搞定|对上|完成|交上|解决)了"
++    r"|(?:装回去|对上|弄好|修好|搞定|处理完|完成|解决)了"
++)
++_DECIDED = re.compile(r"(?:决定|打算)(?=.{2,})")
++_OPEN = re.compile(
++    r"[？?]|怎么(?:办|弄|做|处理|下手)|接下来(?:怎么|该)|要不要|能不能|行不行|可以吗|可不可以"
++    r"|帮我|帮忙|请你|请问|告诉我|给我|麻烦你|下一步|还想确认"
++    r"|还没|没弄好|可能|不知道|不确定|不过|但是|但还|才.{0,8}一半"
++)
++_ADVICE = re.compile(
++    r"^(?:(?:那就|就|也|你|还是)\s*)*"
++    r"(?:不用再|不必再|先(?:别|把|去|看|确认|试)|别(?!说|提)|等(?!我|咱).{1,18}再"
++    r"|过(?:两天|几天|一天|一会儿?)再(?:看|查|试|确认)"
++    r"|看完(?:早点|就去|记得)|(?:记得(?:把|去|先)|最好|建议你)|(?:再|回头)(?:看看|查查|动|试|留意)"
++    r"|晃(?:晃|一晃).{0,8}(?:看|试)|去看(?:吧)?$|看吧$)"
++)
++_BOUNDARIES = re.compile(r"(" + re.escape(LLM_SEGMENT_MARKER) + r"|[。！？!?，,；;\n])")
++_ACK = re.compile(r"^(嗯|哦|好啊|好呀|好哦|好吧|行啊|行吧|行|成啊|成吧|成|可以啊)(?:[。！？!?,，\s]+|$)")
++_ECHO_END = re.compile(r"(?:就(?:行|成|好|可以|稳了)|了|啦|吧|正好|要紧)+$")
++_ASSESSMENT = re.compile(r"^[^。！？!?，,；;\n]{2,8}就(?:成|好|行)[。！!]?$")
++_CHECK_TOPIC_END = re.compile(r"(?:匀不匀|松不松|紧不紧|稳不稳)$")
++_FINAL = "。！？!?"
++
++
++def closed_statement(text):
++    return bool(text.strip() and len(text) <= 160 and not _OPEN.search(text)
++                and (_COMPLETED.search(text) or _DECIDED.search(text)))
++
++
++def completed_statement(text):
++    return closed_statement(text) and bool(_COMPLETED.search(text))
++
++
++def _compact(text):
++    return re.sub(r"[\W_]", "", text)
++
++
++def _overlap(words, question):
++    matched = sum(block.size for block in SequenceMatcher(
++        None, words, _compact(question), autojunk=False).get_matching_blocks())
++    return matched / len(words)
++
++
++def _repeated_confirmation(clause, question):
++    clause = clause.removesuffix("了")
++    if not clause.endswith("就行") or clause.startswith("我"):
++        return False
++    repeated = _compact(clause.removesuffix("就行").removeprefix("你"))
++    return len(repeated) >= 3 and _overlap(repeated, question) >= 0.82
++
++
++def _has_reply(text, question, *, keep_assessment=True):
++    ack = _ACK.match(text)
++    remaining = text[ack.end():] if ack else text
++    if keep_assessment and _COMPLETED.search(question) and _ASSESSMENT.fullmatch(remaining.strip()):
++        return True
++    if len(_compact(remaining)) < 3:
++        return False
++    words = "".join(
++        _ECHO_END.sub("", _compact(part)) for part in
++        _BOUNDARIES.split(remaining)[::2]
++    )
++    if not words:
++        return False
++    return _overlap(words, question) < 0.82
++
++
++def trim_unasked_advice(question, text, *, old_reply=False):
++    """Keep the original prefix, omitting empty examples only in model-facing history."""
++    if not closed_statement(question) or not text.strip() or "```" in text:
++        return text
++    pieces = _BOUNDARIES.split(text.strip())
++    start = None
++    for index in range(len(pieces) - 1, -1, -2):
++        clause = pieces[index].strip()
++        if not clause:
++            continue
++        if not _ADVICE.match(clause) and not _repeated_confirmation(clause, question):
++            break
++        start = index
++    if start is None:
++        return text
++    if start == 0:
++        return "" if old_reply else text
++    if pieces[start - 1] in "，," and _CHECK_TOPIC_END.search(pieces[start - 2].strip()):
++        start -= 2
++    while start >= 2 and not pieces[start - 2].strip():
++        start -= 2
++    head = "".join(pieces[:start]).rstrip(" \r\n，,；;")
++    if head.endswith(LLM_SEGMENT_MARKER):
++        head = head.removesuffix(LLM_SEGMENT_MARKER).rstrip()
++    if not _has_reply(head, question, keep_assessment=not old_reply):
++        return "" if old_reply else text
++    if head[-1] not in _FINAL:
++        head += text.strip()[-1] if text.strip()[-1] in _FINAL else "。"
++    return head
++
++
++def plain_assistant_reply(response):
++    return (response is not None and response.role == "assistant" and not response.is_chunk
++            and not response.tools_call_name and not response.tools_call_ids and not response.tools_call_args
++            and response.completion_text
++            and all(isinstance(part, Plain) for part in (response.result_chain.chain if response.result_chain else ())))
++
++
++def closed_report(event):
++    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
++    prepared = state.get("prepared") if isinstance(state, dict) else None
++    if (not prepared or prepared.get("channel") != "private" or state.get("_proactive_reply")
++            or len(prepared.get("debounced_inputs", ())) > 1):
++        return None
++    native = prepared.get("native_input")
++    if (not isinstance(native, NativeConversationInput) or native.quotes or native.images
++            or native.audios or native.videos or native.forwards
++            or not closed_statement(native.text)):
++        return None
++    return native.text
++
++
++def trim_closed_reply(event, response, question):
++    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
++    if not plain_assistant_reply(response) or state.get("_voice_authoring_attempted_response") is response:
++        return
++    selected = trim_unasked_advice(question, response.completion_text)
++    if selected != response.completion_text:
++        response.completion_text = selected
+diff --git a/astrbot_host/core_reply_context.py b/astrbot_host/core_reply_context.py
+--- a/astrbot_host/core_reply_context.py
++++ b/astrbot_host/core_reply_context.py
+@@ -8 +8 @@
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+@@ -11,0 +12 @@
++import re
+@@ -13,0 +15 @@
++from companion_v2.adapters.astrbot.native import NativeConversationInput
+@@ -14,0 +17 @@
++from companion_v2.conversation.short_reply_anchor import short_reply_candidate, standalone_schedule
+@@ -24 +27 @@
+-from companion_v2.execution.models import TaskError, digest, encode, require
++from companion_v2.execution.models import TaskError, digest, encode, require, stamp
+@@ -26,0 +30 @@
++from companion_v2.memory.numbered_reminders import turn_intent
+@@ -83,0 +88 @@
++    sleep_status_reply: bool = False
+@@ -106 +111 @@
+-def _capture_materials(owner, context, at):
++def _capture_materials(owner, context, at, **capture_options):
+@@ -109 +114 @@
+-    snapshot = owner.capture(context, at)
++    snapshot = owner.capture(context, at, **capture_options)
+@@ -234,0 +240,69 @@
++_ROLE_STATE_DIRECT = re.compile(
++    r"^(?:(?:那|所以|嗯|哦|诶|欸)[，,]?\s*)?你"
++    r"(?:现在|这会儿|这会|此刻|今天|最近|刚才|刚刚|这两天)?"
++    r"(?:在?干(?:嘛|吗|啥|什么)|在?做(?:啥|什么)|在?忙(?:啥|什么)"
++    r"|还?在(?:哪(?:儿|里)?|什么地方)|(?:还)?(?:怎么(?:样|了)|好吗|好点了吗)"
++    r"|忙不忙|忙吗|有空吗|累不累|累吗|困不困|困吗|饿不饿|饿吗|睡得怎么样"
++    r"|睡了(?:没|吗)|睡着了吗|(?:还醒着|还没睡|刚醒)[吗么呢？?]"
++    r"|(?:还有|是不是|还|已经)?(?:疲惫|坐着|歇着|休息|在楼下|到家|在外面)[吗么呢？?])"
++)
++_ROLE_STATE_FOLLOWUP = re.compile(
++    r"^(?:(?:那|所以|嗯|哦)[，,]?\s*)?(?:你)?"
++    r"(?:(?:现在|后来|然后|这会儿)呢|好点了吗|还(?:在)?(?:坐着|歇着|休息|忙|困|饿|楼下)吗"
++    r"|(?:肩背|肩膀|后背)还(?:僵|酸|疼)吗)[？?。！!]*$"
++)
++_ROLE_STATE_FOLLOWUP_CUES = (
++    ("坐", ("坐",)), ("歇", ("歇", "休息")), ("休息", ("歇", "休息")),
++    ("楼下", ("楼下",)), ("忙", ("忙",)), ("困", ("困",)), ("饿", ("饿",)),
++    ("肩背", ("肩背", "肩膀", "后背")), ("肩膀", ("肩背", "肩膀", "后背")),
++    ("后背", ("肩背", "肩膀", "后背")),
++)
++_STATUS_ASIDE_PREFERENCE = re.compile(
++    r"[^。！？\n]*回合可以带一句自己的状态或刚在做的事[^。！？\n]*[。！？]?"
++)
++_TIME_RECAP_PREFERENCE = re.compile(
++    r"涉及时间、路线、价格，先复述对方给的条件再给一个数字；条件不够最多问一句。?"
++)
++_CURRENT_ACTIVITY_QUERY = re.compile(
++    r"你(?:现在|这会儿|这会|此刻)?(?:在?(?:干(?:嘛|吗|啥|什么)|做(?:啥|什么)|忙(?:啥|什么))"
++    r"|睡了(?:没|吗)|睡着了吗|还醒着(?:吗|么|呢)?)[。！？!?\s]*"
++)
++
++
++def _private_state_relevant(text, history=()):
++    text = text.strip()
++    if _ROLE_STATE_DIRECT.match(text):
++        return True
++    if not (_ROLE_STATE_FOLLOWUP.fullmatch(text) and history):
++        return False
++    last_user = next((row["text"] for row in reversed(history) if row["speaker"] == "user"), "")
++    if _ROLE_STATE_DIRECT.match(last_user.strip()):
++        return True
++    # A specific follow-up may refer to a near-term update the role volunteered.
++    # An unanchored “然后呢” must not pick up an unrelated update from the role.
++    last = history[-1]
++    return last["speaker"] == "assistant" and any(
++        cue in text and any(word in last["text"] for word in terms)
++        for cue, terms in _ROLE_STATE_FOLLOWUP_CUES
++    )
++
++
++def _private_state_only(text):
++    match = _ROLE_STATE_DIRECT.match(text)
++    return match is not None and not text[match.end():].strip("。！？!?…~～ \t")
++
++
++def _private_turn_uses_role_state(messages, context, native_input, at):
++    text = (getattr(native_input, "text", None) or "").strip()
++    if _private_state_relevant(text):
++        return True
++    if not _ROLE_STATE_FOLLOWUP.fullmatch(text):
++        return False
++    from companion_v2.conversation.native_history import dialogue
++
++    received = min(_input_received_at(native_input, at), at)
++    recent = dialogue(messages, context, at, start=stamp(received - timedelta(minutes=10)),
++                      end=stamp(received), limit=8, max_chars=1000)
++    return _private_state_relevant(text, recent)
++
++
+@@ -241,0 +316,4 @@
++    topic_gated = context.scope.kind is ScopeKind.PRIVATE and isinstance(native_input, NativeConversationInput)
++    current_role_topic = topic_gated and _private_turn_uses_role_state(messages, context, native_input, at)
++    short_reply = topic_gated and short_reply_candidate(native_input.text)
++    sleep_status_reply = False
+@@ -288,0 +367 @@
++        nonlocal sleep_status_reply
+@@ -290,3 +369,17 @@
+-        materials = _ready(_capture_materials(owner, context, at))
+-        return (_material_section("角色当前状态", STATE_INSTRUCTION + owner.instruction(materials),
+-                                  materials) if materials else "")
++        if owner is None:
++            return ""
++        include_simulation = not topic_gated or current_role_topic
++        if include_simulation:
++            materials = _ready(_capture_materials(owner, context, at))
++            if (current_role_topic and _CURRENT_ACTIVITY_QUERY.fullmatch(native_input.text.strip())
++                    and not (native_input.quotes or native_input.images or native_input.audios
++                             or native_input.videos or native_input.forwards)):
++                for item in materials:
++                    if item.purpose == "role_state":
++                        execution = json.loads(item.payload)["simulation"].get("sleep_execution", {})
++                        sleep_status_reply = execution.get("state") == "sleeping"
++                        break
++            return (_material_section("角色当前状态", STATE_INSTRUCTION + owner.instruction(materials),
++                                      materials) if materials else "")
++        materials = _ready(_capture_materials(owner, context, at, include_simulation=False))
++        return _material_section("角色日程", owner.instruction(materials), materials) if materials else ""
+@@ -300,0 +394,6 @@
++        if topic_gated and not current_role_topic:
++            settings["humanized_expression_prompt"] = _STATUS_ASIDE_PREFERENCE.sub(
++                "", settings["humanized_expression_prompt"])
++        if short_reply or (topic_gated and standalone_schedule(native_input.text)):
++            settings["humanized_expression_prompt"] = _TIME_RECAP_PREFERENCE.sub(
++                "", settings["humanized_expression_prompt"])
+@@ -451,0 +551,27 @@
++        from . import private_topic_context as topics
++
++        text = (getattr(native_input, "text", None) or "").strip()
++        proactive_reference = topics.proactive_reference(text) if topic_gated else ""
++        review_reference = topics.review_reference(text) if topic_gated else ""
++
++        def topic_materials(name, title, instruction, load, select, *, requested):
++            optional(name, lambda: _material_section(title, instruction, select(load())) if requested else "")
++
++        from companion_v2.proactive.inspirations import INSTRUCTION
++
++        received_at = min(_input_received_at(native_input, at), at)
++
++        from functools import cache
++
++        @cache
++        def load_inspirations():
++            owner = getattr(messages, "proactive_inspirations", None)
++            return owner.capture_contribution(context, at) if owner is not None else None
++
++        accepts_invitation = topics.short_acceptance(text)
++        asks_source = topics.source_question(text)
++        def accepted_invitation(material):
++            if accepts_invitation and material is not None:
++                return topics.recent_invitation(json.loads(material.payload)["items"], received_at)
++            return None
++
+@@ -455,3 +581,2 @@
+-                return ""
+-            received_at = _input_received_at(native_input, at)
+-            snapshot = owner.capture(context, min(received_at, at), action="conversation.reply",
++                return ()
++            snapshot = owner.capture(context, received_at, action="conversation.reply",
+@@ -459,2 +584,4 @@
+-            items = owner.read(snapshot, context, at, action="conversation.reply")
+-            materials = tuple(ContextContribution("core-sent-" + digest(item), "delivery.history",
++            return owner.read(snapshot, context, at, action="conversation.reply", round_metadata=topic_gated)
++
++        def sent_materials(items):
++            return tuple(ContextContribution("core-sent-" + digest(item), "delivery.history",
+@@ -462,3 +589,14 @@
+-            return _material_section("本窗口已发送的主动消息与提醒", SENT_CONTINUATION_INSTRUCTION, materials)
+-
+-        optional("sent_messages", sent_messages)
++
++        def sent_scoped():
++            rows = sent_messages()
++            if not topic_gated:
++                return _material_section("本窗口已发送的主动消息与提醒", SENT_CONTINUATION_INSTRUCTION,
++                                         sent_materials(rows))
++            invitation = accepted_invitation(load_inspirations()) if accepts_invitation else None
++            invitation_round = "delivery:" + digest(["proactive.contact", invitation["contact_id"]]) if invitation else ""
++            selected = topics.sent_items(rows, proactive_reference, invitation_round,
++                                         latest=not proactive_reference and topics.asks_about_previous_message(text))
++            return _material_section("本窗口已发送的主动消息与提醒", SENT_CONTINUATION_INSTRUCTION,
++                                     sent_materials(selected))
++
++        optional("sent_messages", sent_scoped)
+@@ -467,12 +605,16 @@
+-            from companion_v2.proactive.inspirations import INSTRUCTION
+-
+-            owner = getattr(messages, "proactive_inspirations", None)
+-            if owner is None:
+-                return ""
+-            material = owner.capture_contribution(context, at)
+-            if material is None:
+-                return ""
+-            return _material_section("本窗口主动灵感清单", INSTRUCTION,
+-                                     (material,))
+-
+-        optional("proactive_inspirations", inspirations)
++            material = load_inspirations()
++            return (material,) if material is not None else ()
++
++        def relevant_inspirations(materials):
++            if not topic_gated or not materials:
++                return materials
++            material, = materials
++            invitation = accepted_invitation(material)
++            items = [item for item in json.loads(material.payload)["items"]
++                     if topics.matches(proactive_reference, item["text"]) or item == invitation
++                     or asks_source and item["provenance"]]
++            return (replace(material, payload=encode({"items": items})),) if items else ()
++
++        topic_materials("proactive_inspirations", "本窗口主动灵感清单", INSTRUCTION,
++                        inspirations, relevant_inspirations,
++                        requested=not topic_gated or bool(proactive_reference or accepts_invitation or asks_source))
+@@ -480,3 +622,5 @@
+-        optional("memory", lambda: _material_section("当前私聊记忆", system_text("memory", MEMORY_INSTRUCTION),
+-            _memory_materials(getattr(messages, "memory_context", None), context, native_input, at,
+-                              perception_settings()["calendar_timezone"])))
++        numbered = topic_gated and turn_intent(application.runtime, context, native_input)
++        if not numbered:
++            optional("memory", lambda: _material_section("当前私聊记忆", system_text("memory", MEMORY_INSTRUCTION),
++                _memory_materials(getattr(messages, "memory_context", None), context, native_input, at,
++                                  perception_settings()["calendar_timezone"])))
+@@ -486,5 +630,6 @@
+-        optional("legacy_memory", lambda: _material_section("迁入的历史资料",
+-            "这些是经过身份映射的旧版历史资料，保留各自时间与来源。旧偏好、旧情绪、未完话头和承诺只说明当时，"
+-            "不恢复旧任务或授权，也不当作当前状态；结合本轮表达自然回忆，需要更多细节时继续查询历史记忆。",
+-            _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
+-                                     perception_settings()["calendar_timezone"])))
++        if not numbered:
++            optional("legacy_memory", lambda: _material_section("迁入的历史资料",
++                "这些是经过身份映射的旧版历史资料，保留各自时间与来源。旧偏好、旧情绪、未完话头和承诺只说明当时，"
++                "不恢复旧任务或授权，也不当作当前状态；结合本轮表达自然回忆，需要更多细节时继续查询历史记忆。",
++                _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
++                                         perception_settings()["calendar_timezone"])))
+@@ -493 +638,4 @@
+-        captured("life", "角色生活", LIFE_INSTRUCTION, getattr(messages, "life_context", None))
++        topic_materials("life", "角色生活", LIFE_INSTRUCTION,
++                        lambda: _capture_materials(getattr(messages, "life_context", None), context, at),
++                        lambda items: topics.life_items(items, text, current_role_topic) if topic_gated else items,
++                        requested=not topic_gated or topics.life_requested(text, current_role_topic))
+@@ -496,2 +644,4 @@
+-        captured("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
+-                 getattr(messages, "role_self_review_context", None))
++        topic_materials("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
++                        lambda: _capture_materials(getattr(messages, "role_self_review_context", None), context, at),
++                        lambda items: topics.review_items(items, review_reference) if topic_gated else items,
++                        requested=not topic_gated or bool(review_reference))
+@@ -541,0 +692,10 @@
++        capture_options = {}
++        if topic_gated:
++            from .core_reply_closed_turn import closed_statement
++            from .private_topic_context import short_acceptance
++
++            text = native_input.text.strip()
++            if (not text or short_reply or short_acceptance(text)
++                    or closed_statement(text)):
++                return ""
++            capture_options["private_input"] = text
+@@ -543,6 +703,2 @@
+-        snapshot = owner.capture(context, at, policy=policy)
+-        # This prompt is sealed before the optional Laya decision runs, so the
+-        # native path cannot narrow rules by intent: it pins the rotation's first
+-        # ``rules_per_turn`` rules and records exactly those identifiers as the
+-        # injection. Selecting a rule that sits behind unrelated ones by intent
+-        # belongs to the V2 reply generator, which has the decision in hand.
++        snapshot = owner.capture(context, at, policy=policy, **capture_options)
++        # The core reply records exactly the rules that survive the bounded selection.
+@@ -583,0 +740 @@
++        sleep_status_reply=sleep_status_reply,
+diff --git a/astrbot_host/core_reply_model_history.py b/astrbot_host/core_reply_model_history.py
+new file mode 100644
+--- /dev/null
++++ b/astrbot_host/core_reply_model_history.py
+@@ -0,0 +1,233 @@
++"""Project relevant private history without changing the saved conversation."""
++import re
++
++from astrbot.core.agent.message import TextPart, ThinkPart
++
++from .core_reply_closed_turn import closed_statement, completed_statement, trim_unasked_advice
++from .core_reply_context import _private_state_only, _private_state_relevant
++from .private_topic_context import life_requested, matches, proactive_reference
++from companion_v2.conversation.group_observation import topic_signature
++from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
++
++_RECALL = re.compile(r"还记得|记不记得|(?:之前|刚才|上次|当时).{0,8}(?:让你记|说过|说的|提过|提到|发的|提醒)"
++                     r"|原话|原文|聊天记录|你(?:刚才|刚刚|之前|上次|当时)(?:说|提|发|回复)"
++                     r"|我(?:之前|刚才|上次|当时)问")
++_NEAR = re.compile(r"楼下|下楼|档案|旧档|编号|库房|归架|目录卡|账本|收尾|收工|收拾|坐着|坐一会"
++                   r"|歇着|歇一会|休息|找点吃的|吃完|吃饭|晚饭|手上.*(?:灰|纸)|肩背|手头的活|往回走")
++_FIRST = re.compile(r"^(?:我(?:这边|这儿|这里)?|这边|手头|手上的?|手边)(?!们|以为|觉得|猜|还以为)")
++_IMPLICIT = re.compile(r"^(?:还没弄完|还差几张|(?:刚|刚刚|正|还在|已经|这会儿)(?:在|把)?"
++                       r"(?:楼下|下楼|档案馆|库房|窗边|坐着|歇|吃|收|理|归)|在(?:档案馆|楼下|窗边)|起来了[，,]|(?:档案|旧档|编号)(?:刚|还|已|一对))")
++_SENTENCES = re.compile(r"[^。！？!?\r\n]+[。！？!?]*|[\r\n]+|[。！？!?]+")
++_DEPARTURE = re.compile(
++    r"^我(?:这会儿|这边|这儿|这里|现在)?(?:刚刚|刚|还没|还未|已经|正要)"
++    r"(?:出门|回家|到家|进门|下楼|上楼|回来)(?:了|呢)?"
++    r"(?:[，,]\s*(?:外边|外面)(?:有点|挺)(?:凉|冷|热))?[。！？!?]*$"
++)
++_POSITION = re.compile(
++    r"^我(?:这会儿|这边|这儿|这里|现在)?(?:还没出门[，,]\s*)?"
++    r"(?:还在|正在|在)(?:屋里|家里|楼下|窗边)?(?:坐着|歇着|休息)(?:呢)?[。！？!?]*$"
++)
++_FREE_TIME = re.compile(r"(?:^|[，,])\s*我(?:这边|这儿|这里)?(?:正好|刚好)?也?空着([。！？!?]*)$")
++_WAKE_ASIDE = re.compile(
++    r"^我(?:这边|这儿|这里|这会儿|现在)?(?:还醒着|还没睡(?:着|实)?)"
++    r"(?:[，,]\s*(?:屋里(?:还)?黑着|灯(?:还)?关着))?[。！？!?]*$"
++)
++_ASIDE_BOUNDARY = re.compile(
++    r"[。！？!?，,；;\r\n]\s*(?:" + re.escape(LLM_SEGMENT_MARKER) + r"\s*)?(?=我)"
++)
++_WRITING_REQUEST = re.compile(r"写|创作|改稿|润色|翻译|复述|模仿|引用|剧本|台词")
++_STATE_QUESTION = re.compile(r"(?:你|茳风).{0,14}(?:出门|在家|在屋里|在楼下|在外面|回家|有空|空着)|你呢[？?。]?$")
++_PAST_STATE_QUERY = re.compile(r"刚才|刚刚|今天|最近|这两天")
++_PROCEDURAL_REQUEST = re.compile(
++    r"(?:帮忙|帮我|说说|请问).{0,14}下一步|下一步(?:呢|怎么|该|[？?])"
++    r"|接下来(?:怎么|该)|该怎么|怎么(?:办|做|弄|处理|下手)|(?:给我|告诉我).{0,12}(?:步骤|办法)"
++)
++_COMPLETION_FILLER = re.compile(r"已经|也(?=[^，。！？,!?]{1,5}了(?:[，。！？,!?]|$))")
++
++
++def private_history_topic(prepared):
++    """Return the current topic for a private reply that may omit old asides."""
++    if prepared.get("channel") != "private":
++        return None
++    native = prepared["native_input"]
++    text = native.text.strip()
++    if (not text or native.quotes or _private_state_relevant(text)
++            or "【角色当前状态】" in prepared.get("prompt_instruction", "")
++            or _RECALL.search(text) or proactive_reference(text)):
++        return None
++    return topic_signature(text)
++
++
++def private_model_history_topic(prepared):
++    """A fresh state reading supersedes old standalone answers about that state."""
++    topic = private_history_topic(prepared)
++    instruction = prepared.get("prompt_instruction", "")
++    if (topic is not None or prepared.get("channel") != "private"
++            or "【角色当前状态】" not in instruction or '"kind":"role_state"' not in instruction):
++        return topic
++    native = prepared["native_input"]
++    text = native.text.strip()
++    if not native.quotes and not _PAST_STATE_QUERY.search(text) and _private_state_only(text):
++        return ""
++    return None
++
++
++def _detached_state(text, topic):
++    return (_DEPARTURE.fullmatch(text) and not matches(topic, "出门外面")
++            or _POSITION.fullmatch(text) and not matches(topic, "屋里楼下坐着")
++            or _FREE_TIME.fullmatch(text) and not matches(topic, "有空")
++            or _WAKE_ASIDE.fullmatch(text) and not matches(topic, "还醒着还没睡关灯"))
++
++
++def without_trailing_status(text, prepared):
++    """Keep the topic reply when a separate, unsolicited status follows it."""
++    topic = private_history_topic(prepared)
++    if topic is None or "```" in text:
++        return text
++    request = prepared["native_input"].text
++    if _WRITING_REQUEST.search(request) or _STATE_QUESTION.search(request) or life_requested(request, False):
++        return text
++    return _without_detached_suffix(text, topic)
++
++
++def _without_detached_suffix(text, topic):
++    for boundary in reversed(tuple(_ASIDE_BOUNDARY.finditer(text))):
++        aside = text[boundary.end():].strip()
++        head = text[:boundary.start()].rstrip()
++        if head and _detached_state(aside, topic):
++            punctuation = text[boundary.start()]
++            if punctuation in "。！？!?":
++                return head + punctuation
++            if punctuation in "，,；;" and aside[-1] in "。！？!?":
++                return head + aside[-1]
++            return head
++    return text
++
++
++def without_old_status(text, topic):
++    kept = []
++    for piece in _SENTENCES.findall(text):
++        line = piece.strip()
++        if _detached_state(line, topic):
++            continue
++        head = _without_detached_suffix(line, topic)
++        if head != line:
++            kept.append(head)
++            continue
++        free_time = _FREE_TIME.search(line)
++        if free_time and not matches(topic, "有空"):
++            if free_time.start():
++                kept.append(line[:free_time.start()] + free_time.group(1))
++            continue
++        clues = _NEAR.finditer(line)
++        if (_FIRST.match(line) or _IMPLICIT.match(line)) and (terms := tuple(clues)):
++            relevant = any(matches(topic, term.group()) for term in terms)
++        else:
++            relevant, terms = False, ()
++        if terms and not relevant:
++            response = re.search(r"[，,](?:不过|但)(能聊[。！？!?]*)$", line)
++            if response:
++                kept.append(response.group(1))
++            elif "，" in line or "," in line:
++                kept.append(piece)
++        else:
++            kept.append(piece)
++    result = "".join(kept)
++    return text if result == text else result.strip()
++
++
++def _completed_topic(report):
++    return topic_signature(_COMPLETION_FILLER.sub("", report)) if completed_statement(report) else ""
++
++
++def _omit_old_pair(completed_topic, text):
++    return (_private_state_only(text)
++            or completed_topic and _PROCEDURAL_REQUEST.search(text)
++            and matches(completed_topic, _COMPLETION_FILLER.sub("", text)))
++
++
++def _user_text(content):
++    if isinstance(content, str):
++        return content.strip()
++    if (isinstance(content, list) and content and isinstance(content[0], TextPart)
++            and all(isinstance(part, TextPart) and part.text.startswith("<system_reminder>")
++                    for part in content[1:])):
++        return content[0].text.strip()
++    return ""
++
++
++def model_private_timeline(snapshot, topic, *, report):
++    before = []
++    report = report.strip()
++    history = snapshot["before_input"]
++    repeated_turns = {row["turn_id"] for row in history
++                      if row["speaker"] == "user" and row["text"].strip() == report
++                      } if closed_statement(report) else set()
++    completed_topic = _completed_topic(report)
++    replied = {row["turn_id"] for row in history if row["speaker"] == "assistant"}
++    stale_turns = {row["turn_id"] for row in history
++                   if row["speaker"] == "user" and row["turn_id"] in replied
++                   and _omit_old_pair(completed_topic, row["text"].strip())}
++    for row in history:
++        if row["turn_id"] in stale_turns:
++            continue
++        if row["speaker"] != "assistant" or row["turn_id"].startswith("delivery:"):
++            before.append(row)
++            continue
++        text = without_old_status(row["text"], topic)
++        if text and row["turn_id"] in repeated_turns:
++            text = trim_unasked_advice(report, text, old_reply=True)
++        if text:
++            before.append(row if text == row["text"] else {**row, "text": text})
++    if snapshot.get("last_sent_reply_turn_id") in stale_turns:
++        return {**snapshot, "before_input": before, "last_sent_reply_turn_id": None}
++    return {**snapshot, "before_input": before}
++
++
++def model_history(messages, old_ids, topic, *, report):
++    out = []
++    report = report.strip()
++    match_report = closed_statement(report)
++    completed_topic = _completed_topic(report)
++    stale = set()
++    for user, reply in zip(messages, messages[1:]):
++        if (user.role == "user" and reply.role == "assistant" and id(reply) in old_ids
++                and not reply.tool_calls and _omit_old_pair(completed_topic, _user_text(user.content))):
++            stale.update((id(user), id(reply)))
++    repeated_report = False
++    for msg in messages:
++        if id(msg) in stale:
++            repeated_report = False
++            continue
++        content = msg.content
++        if match_report and msg.role == "user":
++            repeated_report = _user_text(content) == report
++        elif msg.role == "tool" or msg.tool_calls:
++            repeated_report = False
++        if id(msg) not in old_ids or msg.role != "assistant" or msg.tool_calls:
++            out.append(msg)
++            continue
++        if isinstance(content, str):
++            text = without_old_status(content, topic)
++            if text and repeated_report:
++                text = trim_unasked_advice(report, text, old_reply=True)
++            if text:
++                out.append(msg if text == content else msg.model_copy(update={"content": text}))
++        elif (isinstance(content, list) and any(isinstance(p, TextPart) for p in content)
++              and all(isinstance(p, (TextPart, ThinkPart)) for p in content)):
++            visible = tuple(part for part in content if isinstance(part, TextPart))
++            parts = []
++            for part in content:
++                if isinstance(part, ThinkPart):
++                    parts.append(part)
++                    continue
++                text = without_old_status(part.text, topic)
++                if text and repeated_report and len(visible) == 1:
++                    text = trim_unasked_advice(report, text, old_reply=True)
++                if text:
++                    parts.append(part if text == part.text else part.model_copy(update={"text": text}))
++            if any(isinstance(part, TextPart) for part in parts):
++                out.append(msg if parts == content else msg.model_copy(update={"content": parts}))
++        else:
++            out.append(msg)
++    return out
+diff --git a/astrbot_host/core_reply_perception.py b/astrbot_host/core_reply_perception.py
+--- a/astrbot_host/core_reply_perception.py
++++ b/astrbot_host/core_reply_perception.py
+@@ -14 +14,4 @@
+-
++from zoneinfo import ZoneInfo
++
++from astrbot.api import logger
++from companion_v2.adapters.astrbot.native import NativeConversationInput
+@@ -15,0 +19,3 @@
++from companion_v2.conversation.short_reply_anchor import (
++    bind_short_reply, focus_short_reply, schedule_activity, standalone_schedule,
++)
+@@ -16,0 +23 @@
++from companion_v2.memory import numbered_reminders
+@@ -17,0 +25 @@
++from companion_v2.conversation.dated_private_history import dated_private_history, requests_dated_history
+@@ -19,0 +28,3 @@
++from .core_reply_reminders import (
++    NATIVE_REMINDER_ROUTE, asks_for_remembered_pickup, explicit_pickup_source, render_reminder,
++)
+@@ -456,0 +468,5 @@
++    state.pop("_proactive_reply", None)
++    state.pop("_short_reply_anchor", None)
++    state.pop("_short_reply_focus", None)
++    state.pop("_short_reply_exchange", None)
++    state.pop("_schedule_activity", None)
+@@ -458 +474,3 @@
+-    if application is not None:
++    numbered = state.get("_numbered_reminder")
++    private_context = None
++    if application is not None and numbered is None:
+@@ -463 +481,2 @@
+-                at=application.tasks.now(), merged_inputs=prepared.get("debounced_inputs", ()))
++                at=application.tasks.now(), merged_inputs=prepared.get("debounced_inputs", ()),
++                background_history=application.background_history)
+@@ -464,0 +484,64 @@
++                from .core_reply_closed_turn import closed_report
++                from .core_reply_model_history import model_private_timeline, private_model_history_topic
++
++                last_sent = private_context["last_sent_reply_turn_id"]
++                if last_sent and last_sent.startswith("delivery:"):
++                    proactive_parts = tuple(part["text"] for part in private_context["before_input"]
++                                            if part["turn_id"] == last_sent)
++                    state["_proactive_reply"] = last_sent, proactive_parts
++                topic = private_model_history_topic(prepared)
++                if topic is not None:
++                    before = private_context["before_input"]
++                    report = closed_report(event) or ""
++                    private_context = model_private_timeline(private_context, topic, report=report)
++                    if report and isinstance(request.prompt, str) and report.strip() == request.prompt.strip():
++                        private_context.pop("current_inputs", None)
++                    skipped = (sum(row["speaker"] == "user" for row in before) -
++                               sum(row["speaker"] == "user" for row in private_context["before_input"]))
++                    if skipped:
++                        logger.info("[CompanionV2] 私聊历史按话题裁剪 turn_id=%s path=before_input user_rows=%s",
++                                    prepared["turn_id"], skipped)
++                if (isinstance(original, NativeConversationInput)
++                        and not (original.quotes or original.images or original.audios
++                                 or original.videos or original.forwards)
++                        and "current_inputs" in private_context):
++                    anchor = bind_short_reply(private_context)
++                    focused = focus_short_reply(private_context, anchor)
++                    inputs = private_context["current_inputs"]
++                    single_input = len(inputs) == 1 and not private_context["after_input"]
++                    activity = ""
++                    if single_input and isinstance(request.prompt, str):
++                        current_text = inputs[0]["text"].strip()
++                        if request.prompt.strip() == current_text:
++                            activity = schedule_activity(current_text)
++                    if activity:
++                        state["_schedule_activity"] = current_text, activity
++                        state.pop("_proactive_reply", None)
++                    new_schedule = single_input and not state.get("_proactive_reply") and (
++                        bool(activity) or standalone_schedule(inputs[0]["text"]))
++                    if new_schedule:
++                        focused = {**private_context, "before_input": [], "last_sent_reply_turn_id": None}
++                        logger.info("[CompanionV2] 新私聊安排仅使用本轮消息 turn_id=%s", prepared["turn_id"])
++                    if anchor and anchor["certainty"] != "relative":
++                        state["_short_reply_anchor"] = anchor
++                        details["short_reply_anchor"] = anchor
++                        logger.info("[CompanionV2] 私聊短答绑定%s turn_id=%s slot=%s certainty=%s",
++                                    "上轮口语报时" if "basis" in anchor else "已送达问题",
++                                    prepared["turn_id"], anchor["slot"], anchor["certainty"])
++                    if focused is not None:
++                        if new_schedule or (anchor and anchor["certainty"] in ("stated", "estimate", "relative")):
++                            if (isinstance(request.prompt, str)
++                                    and request.prompt.strip() == focused["current_inputs"][0]["text"].strip()):
++                                focused.pop("current_inputs")
++                        if anchor and anchor["certainty"] == "relative":
++                            state["_short_reply_anchor"] = anchor
++                            state["_short_reply_exchange"] = tuple(focused["before_input"])
++                            focused = {**focused, "before_input": []}
++                            logger.info("[CompanionV2] 私聊短答绑定当轮约定 turn_id=%s", prepared["turn_id"])
++                        elif anchor and anchor["certainty"] in ("stated", "estimate"):
++                            details["short_reply_anchor"] = {key: anchor[key] for key in ("slot", "certainty")}
++                        logger.info("[CompanionV2] 私聊短答保留当前问答 turn_id=%s before=%d kept=%d",
++                                    prepared["turn_id"], len(private_context["before_input"]),
++                                    len(state.get("_short_reply_exchange", focused["before_input"])))
++                        private_context = focused
++                        state["_short_reply_focus"] = True
+@@ -480,0 +564,67 @@
++    if (application is not None and prepared.get("channel") == "private"
++            and isinstance(query_text, str) and asks_for_remembered_pickup(query_text)):
++        event.set_extra(NATIVE_REMINDER_ROUTE, True)
++        # Legacy recall is built from summaries and can return superseded reminders.
++        if request.func_tool is not None:
++            from astrbot.core.agent.tool import ToolSet
++
++            request.func_tool = ToolSet(tools=[tool for tool in request.func_tool.tools
++                                               if tool.name != "memory_companion_recall"])
++        from companion_v2.execution.models import TaskError
++
++        context = prepared["context"]
++        at = application.memory.writer.tasks.now()
++        try:
++            timezone_name = application.perception_settings.capture(context, at)["settings"]["calendar_timezone"]
++            reminder = await asyncio.to_thread(explicit_pickup_source, application.memory, context,
++                                               prepared["turn_id"], at, timezone_name)
++        except TaskError as error:
++            logger.warning("[CompanionV2] 原生提醒召回不可用 turn_id=%s code=%s",
++                           prepared["turn_id"], error.code)
++            reminder = None
++        state["_grounded_reminder_text"] = render_reminder(reminder)
++        details["current_reminder_source"] = reminder or {"reminder_status": "unavailable"}
++        logger.info("[CompanionV2] 原生提醒召回 turn_id=%s source_id=%s status=%s",
++                    prepared["turn_id"], reminder["source_id"] if reminder else "-",
++                    details["current_reminder_source"]["reminder_status"])
++
++    elif application is not None and numbered is not None and numbered.operation != "add":
++        at = application.tasks.now()
++        context = prepared["context"]
++        zone = application.perception_settings.capture(context, at)["settings"]["calendar_timezone"]
++        reminder = await asyncio.to_thread(numbered_reminders.current_reminder, application.memory,
++                                           context, numbered, at, zone)
++        if numbered.operation == "read":
++            state["_grounded_reminder_text"] = numbered_reminders.render_current(
++                reminder, numbered, query_text, at.astimezone(ZoneInfo(zone)).date())
++        elif reminder is None:
++            state["_grounded_reminder_text"] = "你说的是哪件？"
++        if numbered.operation == "read":
++            details["current_reminder_source"] = reminder or {"reminder_status": "unavailable"}
++        elif reminder is not None:
++            details["matched_reminder"] = {"operation": numbered.operation, "state": "active"}
++            if numbered.operation == "correct":
++                details["matched_reminder"]["description"] = reminder["description"]
++        logger.info("[CompanionV2] 编号提醒读取 turn_id=%s source_id=%s revision=%s status=%s",
++                    prepared["turn_id"], reminder["source_id"] if reminder else "-",
++                    reminder["revision"] if reminder else "-", reminder["reminder_status"] if reminder else "unavailable")
++
++    if (application is not None and numbered is None and isinstance(original, NativeConversationInput)
++            and prepared.get("channel") == "private" and requests_dated_history(original.text)):
++        from companion_v2.execution.models import TaskError
++
++        context = prepared["context"]
++        at = application.tasks.now()
++        try:
++            if "dated_private_history" not in state:
++                zone = application.perception_settings.capture(context, at)["settings"]["calendar_timezone"]
++                before = private_context["before_input"] if private_context is not None else ()
++                state["dated_private_history"] = await asyncio.to_thread(
++                    dated_private_history, application.messages, context, original, before,
++                    at=at, timezone_name=zone)
++            if state["dated_private_history"] is not None:
++                details["dated_private_history"] = state["dated_private_history"]
++        except TaskError as error:
++            logger.info("[CompanionV2] 私聊日期原文读取受限 turn_id=%s code=%s",
++                        prepared["turn_id"], error.code)
++
+@@ -553 +703 @@
+-    if isinstance(context, str) and context.strip():
++    if not state.get("_schedule_activity") and isinstance(context, str) and context.strip():
+@@ -622,0 +773,6 @@
++    dated = details.get("dated_private_history")
++    if dated is not None:
++        logger.info("[CompanionV2] 私聊日期原文进入请求 turn_id=%s state=%s sources=%s",
++                    prepared["turn_id"], dated["state"],
++                    json.dumps([[item["local_date"], item["weekday"], item["observation_id"]]
++                                for item in dated["entries"]], ensure_ascii=False, separators=(",", ":")))
+@@ -628 +784,2 @@
+-        or details.get("astrbot_animated_image_understanding"))
++        or details.get("astrbot_animated_image_understanding") or details.get("current_reminder_source")
++        or details.get("matched_reminder") or details.get("dated_private_history"))
+diff --git a/astrbot_host/core_reply_proactive_history.py b/astrbot_host/core_reply_proactive_history.py
+new file mode 100644
+--- /dev/null
++++ b/astrbot_host/core_reply_proactive_history.py
+@@ -0,0 +1,105 @@
++"""Project private reply history for the provider while retaining the original conversation."""
++
++from astrbot.api import logger
++from astrbot.core.agent.message import Message, TextPart
++from companion_v2.execution.models import digest
++
++from .core_reply import CORE_REPLY_CONTEXT_EXTRA
++from .core_reply_closed_turn import closed_report
++from .core_reply_model_history import model_history, private_model_history_topic
++
++
++def attach_proactive_reply_history(event, run_context, dispatch):
++    if dispatch is None:
++        return
++    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
++    prepared = core.get("prepared") if isinstance(core, dict) else None
++    if not isinstance(prepared, dict):
++        return
++    proactive_reply = core.get("_proactive_reply")
++    short_focus = core.get("_short_reply_focus")
++    short_exchange = tuple(Message(role=row["speaker"], content=row["text"])
++                           for row in core.get("_short_reply_exchange", ()))
++    numbered = core.get("_numbered_reminder")
++    reminder_inputs = core.get("_managed_reminder_inputs", ())
++    private = prepared.get("channel") == "private"
++    topic = private_model_history_topic(prepared)
++    name = "_sanitize_contexts_for_provider"
++    if (not private and proactive_reply is None and not short_focus) or name in dispatch["methods"]:
++        return
++    current = next((index for index in range(len(run_context.messages) - 1, -1, -1)
++                    if run_context.messages[index].role == "user"), None)
++    if current is None:
++        return
++
++    input_message = run_context.messages[current]
++    schedule_turn = core.get("_schedule_activity")
++    focused_input = input_message
++    if schedule_turn:
++        original, activity = schedule_turn
++        body = input_message.content
++        if isinstance(body, str) and body.strip() == original:
++            focused_input = input_message.model_copy(update={"content": activity})
++        elif (isinstance(body, list) and body and isinstance(body[0], TextPart)
++                and body[0].text.strip() == original):
++            prefix = body[0].model_copy(update={"text": activity})
++            focused_input = input_message.model_copy(update={"content": [prefix, *body[1:]]})
++    old_ids = {id(message) for message in run_context.messages[:current] if message.role == "assistant"}
++    runner = dispatch["runner"]
++    sanitize = runner._sanitize_contexts_for_provider
++    assistant = None
++    if proactive_reply is not None:
++        turn_id, parts = proactive_reply
++        assistant = Message(role="assistant", content="\n".join(parts))
++    logged = False
++    projected = False
++    report = closed_report(event) or ""
++
++    def with_proactive_reply(messages):
++        nonlocal logged, projected
++        boundary = next((index for index, message in enumerate(messages)
++                         if message is input_message), None)
++        if boundary is not None and (short_focus or numbered):
++            retained = [message for message in messages[:boundary] if message.role == "system"]
++            if not projected:
++                logger.info("[CompanionV2] %s turn_id=%s provider_history_removed=%d",
++                            "编号提醒只使用原生依据" if numbered else "私聊短答已使用原生时序",
++                            prepared["turn_id"], boundary - len(retained))
++                if focused_input is not input_message:
++                    logger.info("[CompanionV2] 新安排首轮只投影活动 turn_id=%s", prepared["turn_id"])
++                projected = True
++            return sanitize([*retained, *short_exchange, focused_input, *messages[boundary + 1:]])
++        if reminder_inputs and boundary is not None:
++            kept, withheld = [], False
++            for message in messages[:boundary]:
++                if message.role == "user":
++                    body = message.content
++                    text = body if isinstance(body, str) else " ".join(
++                        part.text for part in (body or ()) if isinstance(part, TextPart))
++                    withheld = text.strip() in reminder_inputs
++                if not withheld or message.role == "system":
++                    kept.append(message)
++            messages = [*kept, *messages[boundary:]]
++        contexts = (model_history(messages, old_ids, topic, report=report) if topic is not None else messages)
++        if topic is not None and not projected:
++            skipped = sum(message.role == "user" for message in messages) - sum(
++                message.role == "user" for message in contexts)
++            if skipped:
++                logger.info("[CompanionV2] 私聊历史按话题裁剪 turn_id=%s path=provider_history user_rows=%s",
++                            prepared["turn_id"], skipped)
++            projected = True
++        if assistant is None:
++            return sanitize(contexts)
++        for index, message in enumerate(contexts):
++            if message is input_message:
++                contexts = sanitize([*contexts[:index], assistant, *contexts[index:]])
++                if not logged:
++                    logger.info("[CompanionV2] 主动消息承接 reply_turn=%s delivery_turn=%s "
++                                "before_input_parts=%d body_digest=%s",
++                                core["prepared"]["turn_id"], turn_id, len(parts), digest(parts))
++                    logged = True
++                return contexts
++        return sanitize(contexts)
++
++    dispatch["methods"][name] = (name in vars(runner), vars(runner).get(name), with_proactive_reply)
++    setattr(runner, name, with_proactive_reply)
+diff --git a/astrbot_host/core_reply_receipt_delivery.py b/astrbot_host/core_reply_receipt_delivery.py
+new file mode 100644
+--- /dev/null
++++ b/astrbot_host/core_reply_receipt_delivery.py
+@@ -0,0 +1,75 @@
++"""Reconcile a committed forget confirmation with current QQ server history."""
++
++import asyncio
++import re
++
++from aiocqhttp.exceptions import ActionFailed, ApiError, NetworkError
++from astrbot.api import logger
++from astrbot.core.message.components import Plain
++
++_REPLY_TIMEOUT = re.compile(r"send private message failed: send reply \d+ timed out after \d+ ms")
++
++
++def _author(message):
++    sender = message.get("sender")
++    return str(sender.get("user_id", "")) if isinstance(sender, dict) else str(message.get("user_id", ""))
++
++
++def _text(message):
++    value = message.get("message")
++    if isinstance(value, list) and all(isinstance(part, dict) and part.get("type") == "text" for part in value):
++        return "".join(str(part.get("data", {}).get("text", "")) for part in value)
++    if isinstance(value, str):
++        return value
++    return None
++
++
++async def reconcile_forget_confirmation(event, state, part, error):
++    """Use the latest unanchored QQ history, which SnowLuma fetches from the server."""
++    receipt = state.get("_committed_forget_receipt")
++    if (not receipt or state.get("_forget_delivery_checked") or state["send_attempts"] != 1
++            or state["prepared"].get("channel") != "private"
++            or not isinstance(error, ActionFailed) or error.retcode != 100
++            or not _REPLY_TIMEOUT.fullmatch(str(error.result.get("wording", "")))):
++        return None
++    chain = getattr(part, "chain", ())
++    if len(chain) != 1 or not isinstance(chain[0], Plain):
++        return None
++    if event.get_platform_name() != "aiocqhttp":
++        return None
++    trigger = str(event.message_obj.message_id)
++    peer, bot = str(event.get_sender_id()), str(event.get_self_id())
++    if not trigger or not peer.isdecimal() or not bot.isdecimal() or peer == bot:
++        return None
++    state["_forget_delivery_checked"] = True
++    try:
++        history = await asyncio.wait_for(
++            event.bot.call_action("get_friend_msg_history", user_id=int(peer), self_id=int(bot),
++                                  message_id=0, count=16, reverse_order=True), timeout=20)
++    except (ApiError, NetworkError, TimeoutError):
++        logger.info("[CompanionV2] 遗忘确认回执复核失败 operation_id=%s", receipt)
++        return None
++    messages = history.get("messages") if isinstance(history, dict) else None
++    if not isinstance(messages, list) or any(not isinstance(row, dict) for row in messages):
++        return None
++    for offset, row in enumerate(messages):
++        if row.get("message_type") != "private" or str(row.get("message_id", "")) != trigger or _author(row) != peer:
++            continue
++        following = messages[offset + 1:]
++        # History is ordered by QQ, whose timestamps can lead or lag this host.
++        # Stop at the next user message so an acknowledgment from another turn cannot match.
++        for item in following:
++            author = _author(item)
++            if author == peer:
++                break
++            if author != bot or item.get("message_type") != "private" or _text(item) != chain[0].text:
++                continue
++            logger.info("[CompanionV2] QQ 历史已确认遗忘回执 operation_id=%s", receipt)
++            return "confirmed"
++        # A later exchange makes a missing receipt ambiguous. The ordinary
++        # uncertain-send fence remains in effect for that case.
++        if not following:
++            logger.info("[CompanionV2] QQ 历史未见遗忘回执，本轮补发一次 operation_id=%s", receipt)
++            return "retry"
++        return None
++    return None
+diff --git a/astrbot_host/core_reply_reminders.py b/astrbot_host/core_reply_reminders.py
+new file mode 100644
+--- /dev/null
++++ b/astrbot_host/core_reply_reminders.py
+@@ -0,0 +1,117 @@
++"""Resolve a remembered pickup instruction through the private source index."""
++from datetime import date, timedelta
++import re
++from zoneinfo import ZoneInfo
++
++from companion_v2.execution.models import TaskError, digest, encode, require
++from companion_v2.foundation.refs import ScopeKind
++from companion_v2.memory import codec
++from companion_v2.memory.models import AtomRef, owner_key, timestamp
++from companion_v2.memory.time_intent import reminder_day_range
++
++# Named subjects and dates stay on the ordinary query path, which can honor those qualifiers.
++_QUESTION = re.compile(
++    r"(?:(?:我)?(?:之前|上次|以前|先前|当时)(?:我)?(?:有次)?(?:让|请|叫)你(?:帮我)?"
++    r"记(?:下|住)?(?:过)?的(?:那条|那个|那项)?|还记得我(?:之前|上次|以前)让你记(?:下|住)?的(?:那条|那个|那项)?)"
++    r"(?:取件|领件|拿件)提醒(?:是(?:什么|啥|哪一条)|是什么来着|是什么事|吗|么|呢)?[？?。]?"
++)
++_PICKUP = re.compile(r"取件|取回|领回|拿回|取走|领走|拿走|领件|拿件")
++_REGISTER = re.compile(r"^(?:(?:那|对了)[，,]\s*)?(?:记一下|记下(?:来)?|帮我记(?:一下|下|住)?|提醒我|记得提醒我)")
++
++
++NATIVE_REMINDER_ROUTE = "_companion_v2_native_reminder_route"
++
++
++def asks_for_remembered_pickup(text):
++    return bool(_QUESTION.fullmatch(re.sub(r"\s+", "", text)))
++
++
++def explicit_pickup_source(memory, context, turn_id, before, timezone_name):
++    if context.scope.kind is not ScopeKind.PRIVATE:
++        return None
++    access = memory.writer.access
++    access.check(context)
++    policy = access.policy_for(context)
++    if not policy.automatic_context or not policy.context_items:
++        return None
++    session_id = "memory-reminder-" + digest([context.key, turn_id])
++    memory.query.begin(context, session_id, expires_at=before + timedelta(minutes=10))
++    limit = min(policy.query_items, 12)
++    args = {"query_intent": "取件 取回 领回 拿回 取走 领走 领件 拿件", "kind": "sources", "limit": limit}
++    result = require(memory.query.query(context, session_id, **args))
++    # Only follow the build cursor. A ready page already contains ranked
++    # evidence; a live observation can invalidate a subsequent results cursor.
++    if result["index_state"] == "catching_up" and result["next_cursor"] and policy.turn_calls > 1:
++        result = require(memory.query.query(context, session_id, cursor=result["next_cursor"], **args))
++    candidates = [item for item in result["items"] if item["source_kind"] == "human_message"
++                  and _REGISTER.match(item["excerpt"].strip()) and _PICKUP.search(item["excerpt"])
++                  and timestamp(item["message_time"]) < before]
++    for item in sorted(candidates, key=lambda item: timestamp(item["message_time"]), reverse=True):
++        try:
++            # Revalidate the source and every guard against one read snapshot.
++            with memory.runtime.read_snapshot():
++                evidence = memory.query.resolve(context, session_id, item["handle"])
++                if evidence.speaker_id != context.actor.subject.subject_id:
++                    continue
++                original = access.evidence(context, evidence, at=before)
++                if evidence.start != 0 or not (_REGISTER.match(original.strip()) and _PICKUP.search(original)):
++                    continue
++                source = evidence.source
++                occurred_at = timestamp(item["message_time"])
++                guards = memory.runtime.read_all(
++                    """SELECT g.reason, g.atom_id, a.revision FROM memory_guards g
++                       LEFT JOIN memory_atoms a ON a.atom_id = g.atom_id AND a.owner_key = g.owner_key
++                       WHERE g.owner_key = ? AND g.evidence_key = ?""",
++                    (owner_key(context), digest(source)),
++                )
++                if guards:
++                    if len(guards) != 1 or guards[0]["reason"] != "correct" or guards[0]["revision"] is None:
++                        return None
++                    corrected = memory.writer.read(context, AtomRef(guards[0]["atom_id"], guards[0]["revision"]))
++                    if not corrected.is_success:
++                        return None
++                    fact = corrected.unwrap()
++                    supporting = tuple(codec.evidence(row) for row in fact["evidence"])
++                    supporting = [row for row in supporting if row.source_kind == "human_message"
++                                  and row.speaker_id == context.actor.subject.subject_id
++                                  and row.source.issued_at < before]
++                    if not supporting:
++                        return None
++                    evidence = max(supporting, key=lambda row: row.source.issued_at)
++                    original = access.evidence(context, evidence, at=before)
++                    source, occurred_at = evidence.source, evidence.source.issued_at
++                    window = reminder_day_range(original, occurred_at, timezone_name)
++                    if "deadline_date" not in window:
++                        window = reminder_day_range(fact["representation"], occurred_at, timezone_name)
++                else:
++                    window = reminder_day_range(original, occurred_at, timezone_name)
++                # The due date governs the reminder window, never the completion of the pickup.
++                deadline = window.get("deadline_date")
++                today = memory.writer.tasks.now().astimezone(ZoneInfo(timezone_name)).date()
++                status = ("unknown" if deadline is None else
++                          "expired" if date.fromisoformat(deadline) < today else "scheduled")
++                payload = {"source_id": source.source_id, "source_kind": evidence.source_kind,
++                           "message_time": occurred_at.isoformat(), "original_text": original,
++                           **window, "reminder_status": status}
++                if guards:
++                    payload["corrected_reminder"] = fact["representation"]
++                if len(encode(payload)) <= min(policy.context_chars, policy.inclusion_chars):
++                    return payload
++        except TaskError:
++            continue
++    return None
++
++
++def render_reminder(source):
++    if source is None:
++        return "那条取件提醒的原话我没查到。"
++    if "deadline_date" not in source:
++        return f"我查到你当时写的是「{source['original_text']}」。"
++    first, last = (date.fromisoformat(source[key]) for key in ("date_range_start", "deadline_date"))
++    start = f"{first.year}年{first.month}月{first.day}日"
++    end = f"{last.year}年{last.month}月{last.day}日" if last.year != first.year else f"{last.month}月{last.day}日"
++    window = f"{start}到{end}，{end}截止" if first != last else f"{start}截止"
++    action = _REGISTER.sub("", source["action_text"], count=1).lstrip("，,：: ")
++    action = action.removeprefix("让我").strip("，,。！？!? ")
++    status = "，这个期限已经过了" if source["reminder_status"] == "expired" else ""
++    return f"你当时让我记的是{action}。{window}{status}。"
+diff --git a/astrbot_host/core_reply_segmentation.py b/astrbot_host/core_reply_segmentation.py
+--- a/astrbot_host/core_reply_segmentation.py
++++ b/astrbot_host/core_reply_segmentation.py
+@@ -5 +5 @@
+-from dataclasses import fields
++from dataclasses import fields, replace
+@@ -23,0 +24 @@
++PARAGRAPH_BREAK = re.compile(r"(?:\r?\n[ \t]*){2,}")
+@@ -60 +61 @@
+-def _parts(policy, text):
++def _parts(policy, text, *, scope_kind):
+@@ -66 +67,9 @@
+-    return policy.parts(text) if len(text) <= 65536 else ("".join(parts),)
++    if len(text) > 65536:
++        return ("".join(parts),)
++    if (scope_kind == "private" and policy.enabled and not (policy.llm_controlled and len(parts) > 1)
++            and PARAGRAPH_BREAK.search(text)):
++        paragraphs = replace(policy, rule_mode="paragraphs", threshold=max(policy.threshold, len(text)))
++        segmented = paragraphs.parts(text)
++        if len(segmented) > 1:
++            return segmented
++    return policy.parts(text)
+@@ -79 +88 @@
+-        return (present_text_parts(text, presentation, lambda body: _parts(policy, body),
++        return (present_text_parts(text, presentation, lambda body: _parts(policy, body, scope_kind=scope_kind),
+@@ -81 +90 @@
+-                if presentation is not None else _parts(policy, text))
++                if presentation is not None else _parts(policy, text, scope_kind=scope_kind))
+@@ -224 +233 @@
+-            raw_parts = split_message(message, policy)
++            raw_parts = split_message(message, policy, scope_kind=prepared.get("channel", "private"))
+diff --git a/astrbot_host/core_reply_tools.py b/astrbot_host/core_reply_tools.py
+--- a/astrbot_host/core_reply_tools.py
++++ b/astrbot_host/core_reply_tools.py
+@@ -16,0 +17 @@
++from companion_v2.memory import numbered_reminders
+@@ -210,0 +212,11 @@
++        source = _field(self.prepared, "native_input")
++        self.numbered_reminder = (
++            numbered_reminders.turn_intent(application.runtime, self.context, source)
++            if source is not None and self.context.scope.kind is ScopeKind.PRIVATE
++            and _field(self.prepared, "debounced_message_count", 1) <= 1 else None
++        )
++        if self.numbered_reminder is not None:
++            event.set_extra(numbered_reminders.EVENT_KEY, True)
++            state["_numbered_reminder"] = self.numbered_reminder
++        elif self.context.scope.kind is ScopeKind.PRIVATE:
++            state["_managed_reminder_inputs"] = numbered_reminders.managed_input_texts(application.runtime, self.context)
+@@ -223,0 +236,17 @@
++        if self.numbered_reminder is not None:
++            action = self.numbered_reminder.action
++            if action is None or tools.memory is None:
++                return ()
++            permission = ("memory.propose" if self.numbered_reminder.operation == "add"
++                          else numbered_reminders.CONTROL)
++            try:
++                tools.memory.memory.writer.access.check(context, permission)
++            except TaskError:
++                return ()
++            # The model chooses whether to call the native action. Its target
++            # and the original evidence come only from this admitted message.
++            return tuple(_OfferedTool(ToolSpec(spec.action, spec.description,
++                         encode({"type": "object", "properties": {
++                             "operation": {"type": "string", "enum": [self.numbered_reminder.operation]},
++                         }, "additionalProperties": False})), "memory")
++                         for spec in tools.memory.catalog if spec.action == action)
+@@ -605,4 +634,9 @@
+-                if offered.owner in ("calendar", "growth", "relationships", "group"):
+-                    await self.wait_source()
+-                result = executor_for(self.application).local(self, call_id, action, arguments,
+-                    lambda identifier: self._command(offered.owner, action, arguments, call_id, identifier))
++                if self.numbered_reminder is not None and offered.owner == "memory":
++                    source = await self.wait_source()
++                    result = executor_for(self.application).local(self, call_id, action, arguments,
++                        lambda _: self._numbered_reminder_command(action, call_id, source))
++                else:
++                    if offered.owner in ("calendar", "growth", "relationships", "group"):
++                        await self.wait_source()
++                    result = executor_for(self.application).local(self, call_id, action, arguments,
++                        lambda identifier: self._command(offered.owner, action, arguments, call_id, identifier))
+@@ -653,0 +688,22 @@
++        return result
++
++    def _numbered_reminder_command(self, action, call_id, source):
++        native = self.application.tools.memory
++        memory = native.memory
++        sid = "memory:" + self.turn_id
++        memory.query.begin(self.context, sid)
++        access = memory.writer.access
++        evidence = access.capture(self.context, source)
++        text = access.evidence(self.context, evidence)
++        handle = memory.query.offer(self.context, sid, evidence)
++        settings = self.application.perception_settings.capture(self.context, self.application.tasks.now())["settings"]
++        incoming = _field(self.prepared, "native_input")
++        if (text.strip() != incoming.text.strip()
++                or numbered_reminders.turn_intent(memory.runtime, self.context, incoming) != self.numbered_reminder):
++            raise TaskError("reminder_target_changed", "the referenced reminder changed before the operation")
++        args = numbered_reminders.native_arguments(memory, self.context, self.numbered_reminder,
++                                                   evidence, text, handle, settings["calendar_timezone"])
++        result, operation_id = numbered_reminders.execute_mutation(native, self.context, self.numbered_reminder,
++                                                                    self.turn_id, call_id, args)
++        if action == numbered_reminders.FORGET and result["effect"] == "committed":
++            self.state["_committed_forget_receipt"] = operation_id
+@@ -721,0 +778,4 @@
++    if session.numbered_reminder is not None:
++        existing = []
++        if not offered:
++            req.func_tool = None
+diff --git a/astrbot_host/core_reply_turn_gate.py b/astrbot_host/core_reply_turn_gate.py
+--- a/astrbot_host/core_reply_turn_gate.py
++++ b/astrbot_host/core_reply_turn_gate.py
+@@ -44,0 +45,2 @@
++from companion_v2.execution.models import digest
++
+@@ -63 +65,2 @@
+-        if not isinstance(event.get_extra(CORE_REPLY_CONTEXT_EXTRA), dict):
++        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
++        if not isinstance(core, dict):
+@@ -88,0 +92,2 @@
++        from .core_reply_closed_turn import closed_report
++        report = closed_report(event)
+@@ -93,0 +99,12 @@
++        if report and not runner.streaming:
++            gate["closed_report"] = report
++        prepared = core.get("prepared")
++        if prepared and prepared.get("sleep_status_reply") and not runner.streaming:
++            gate["sleep_status"] = prepared
++        if prepared and core.get("_short_reply_anchor") and not runner.streaming:
++            gate["short_reply_anchor"] = core["_short_reply_anchor"]
++            gate["short_reply_turn_id"] = prepared["turn_id"]
++        if prepared and core.get("_short_reply_focus") and not runner.streaming:
++            gate["short_reply_focus"] = prepared["turn_id"]
++        if prepared and core.get("_grounded_reminder_text") and not runner.streaming:
++            gate["grounded_reminder"] = (prepared["turn_id"], core["_grounded_reminder_text"])
+@@ -238,0 +256,30 @@
++            if gate.get("short_reply_focus") and not fragments and not gate.get("failed"):
++                from .core_reply_closed_turn import plain_assistant_reply
++                if plain_assistant_reply(final):
++                    logger.info("[CompanionV2] 私聊短答原始回复 turn_id=%s text_digest=%s",
++                                gate.pop("short_reply_focus"), digest(final.completion_text))
++                    if not gate["rounds_with_tools"] and not gate.get("grounded_reminder"):
++                        from .core_reply_cleanup import without_unbacked_memory_ack
++                        text = without_unbacked_memory_ack(final.completion_text)
++                        if text != final.completion_text:
++                            final.completion_text = text
++                            if final.result_chain:
++                                from astrbot.core.message.message_event_result import MessageChain
++                                final.result_chain = MessageChain().message(text)
++            if gate.get("short_reply_anchor") and not fragments and not gate.get("failed"):
++                from .core_reply_cleanup import ground_short_reply_response
++                ground_short_reply_response(final, gate["short_reply_anchor"], gate["short_reply_turn_id"])
++            if gate.get("grounded_reminder") and not fragments and not gate.get("failed"):
++                from astrbot.core.message.message_event_result import MessageChain
++                if getattr(final, "role", None) == "assistant" and not _tool_round(final):
++                    turn_id, text = gate["grounded_reminder"]
++                    final.completion_text = text
++                    final.result_chain = MessageChain().message(text)
++                    logger.info("[CompanionV2] 按原生来源交付提醒日期 turn_id=%s", turn_id)
++            if gate.get("sleep_status") and not fragments and not gate.get("failed"):
++                from .core_reply_cleanup import ground_sleep_response
++                ground_sleep_response(final, gate["sleep_status"])
++            if (gate.get("closed_report") and not fragments and not gate["rounds_with_tools"]
++                    and not gate.get("failed")):
++                from .core_reply_closed_turn import trim_closed_reply
++                trim_closed_reply(gate["event"], final, gate["closed_report"])
+diff --git a/astrbot_host/external_memory.py b/astrbot_host/external_memory.py
+--- a/astrbot_host/external_memory.py
++++ b/astrbot_host/external_memory.py
+@@ -11,0 +12,4 @@
++from companion_v2.memory.numbered_reminders import turn_intent
++
++
++from .core_reply_reminders import asks_for_remembered_pickup
+@@ -31 +35,3 @@
+-    if registry is None or context.scope.kind is not ScopeKind.PRIVATE:
++    if (registry is None or context.scope.kind is not ScopeKind.PRIVATE
++            or asks_for_remembered_pickup(native_input.text)
++            or turn_intent(application.runtime, context, native_input)):
+diff --git a/astrbot_host/multi_controller.py b/astrbot_host/multi_controller.py
+--- a/astrbot_host/multi_controller.py
++++ b/astrbot_host/multi_controller.py
+@@ -782,0 +783,2 @@
++        from .bilibili_interest import search_bilibili_interest
++        self.session.application.contact_schedule.search_interest_videos = search_bilibili_interest
+diff --git a/astrbot_host/multi_session.py b/astrbot_host/multi_session.py
+--- a/astrbot_host/multi_session.py
++++ b/astrbot_host/multi_session.py
+@@ -1186,0 +1187 @@
++                sleep_status_reply = False
+@@ -1223,0 +1225 @@
++                        sleep_status_reply = prompt.sleep_status_reply
+@@ -1301,0 +1304 @@
++                    "sleep_status_reply": sleep_status_reply,
+diff --git a/astrbot_host/private_topic_context.py b/astrbot_host/private_topic_context.py
+new file mode 100644
+--- /dev/null
++++ b/astrbot_host/private_topic_context.py
+@@ -0,0 +1,102 @@
++"""Select optional role-life background for an ordinary private reply."""
++import json
++import re
++from datetime import datetime, timedelta
++
++from companion_v2.conversation.group_observation import topic_signature, topic_signatures_similar
++
++_SHARED = re.compile(
++    r"^(?:你|茳风)(?:刚才|刚刚|刚|上午|今天(?:早上)?|昨晚|昨天|之前|前面|上次)"
++    r"(?:跟我|给我|和我)?(?:说(?:过|的)?|发(?:过|的)?|分享(?:过|的)?|提(?:过|的|到)?|提醒(?:过|的)?)[，,：:\s]*"
++)
++_LIFE = re.compile(r"^(?:想听听?|说说|讲讲)?(?:你|茳风)(?:自己)?(?:这几天|最近|今天|昨天|昨晚|今早|这两天)?(?:的)?"
++                   r"(?:日记|梦|经历|日常|生活|近况|都?做了(?:些)?什么|干了(?:些)?什么|发生了什么|过得)")
++_REVIEW = re.compile(r"^(?:你|茳风)(?:刚才|刚刚|之前|上次)?(?:为什么|怎么)(?:还|老|又|总)?(?:这么|那样)?(?:说|回|问|收尾)")
++_ACCEPT = re.compile(r"(?:好(?:啊|呀|吧|的)?|行(?:啊|呀|吧)?|可以(?:啊|呀)?|一起吧|来一局|打吧)[。！!]*")
++_SOURCE = re.compile(r"(?:这个|这条|那条|那个|你发的)?(?:新闻|报道)?(?:的)?"
++                     r"(?:来源|出处|原文|链接|网址|哪里看到的|从哪看到的)(?:是哪里|在哪|呢|是什么|是什么啊)?[？?。]*")
++_SLEEP = re.compile(r"(?:睡得|睡了|睡觉|睡眠|困|午睡)")
++
++
++def proactive_reference(text):
++    match = _SHARED.match(text)
++    return topic_signature(text[match.end():]) if match else ""
++
++
++def asks_about_previous_message(text):
++    return _SHARED.match(text) is not None
++
++
++def matches(signature, value):
++    return topic_signatures_similar(signature, topic_signature(value))
++
++
++def short_acceptance(text):
++    return bool(_ACCEPT.fullmatch(text))
++
++
++def source_question(text):
++    return bool(_SOURCE.fullmatch(text))
++
++
++def recent_invitation(items, received):
++    latest = max(items, key=lambda item: item["shared_at"], default=None)
++    if latest is None or latest["purpose"] != "invitation":
++        return None
++    delivered = datetime.fromisoformat(latest["shared_at"])
++    return latest if received - timedelta(minutes=10) <= delivered <= received else None
++
++
++def sent_items(items, reference, confirmed_round="", *, latest=False):
++    matched_rounds = {
++        item["_history_round"] for item in items
++        if item["owner"] == "proactive.contact" and matches(reference, item["text"])
++    } if reference else set()
++    if latest:
++        previous = max((item for item in items if item["owner"] == "proactive.contact"),
++                       key=lambda item: item["delivered_at"], default=None)
++        if previous is not None:
++            matched_rounds.add(previous["_history_round"])
++    return tuple({k: v for k, v in item.items() if k not in ("_history_round", "_history_part")}
++                 for item in items
++                 if item["owner"] != "proactive.contact" or item["_history_round"] in matched_rounds
++                 or item["_history_round"] == confirmed_round)
++
++
++def life_items(materials, text, current):
++    if _LIFE.match(text):
++        if "日记" in text:
++            kind = "role_life_diary"
++        elif "梦" in text:
++            kind = "role_life_dream"
++        else:
++            return materials
++        selected = tuple(item for item in materials if item.purpose == kind)
++    elif current:
++        activities = (item for item in materials if item.purpose == "role_life_activity")
++        if _SLEEP.search(text):
++            selected = tuple(item for item in activities if json.loads(item.payload)["kind"] == "sleep")
++        else:
++            selected = tuple(item for item in activities if json.loads(item.payload)["state"] == "active")
++    else:
++        return ()
++    return tuple(item for item in materials if item.purpose == "role_life_context") + selected if selected else ()
++
++
++def life_requested(text, current):
++    return current or bool(_LIFE.match(text))
++
++
++def review_reference(text):
++    match = _REVIEW.match(text)
++    return topic_signature(text[match.end():]) if match else ""
++
++
++def review_items(materials, reference):
++    if not reference:
++        return ()
++    selected = tuple(item for item in materials
++                     if item.purpose == "self_review_guidance" and
++                     any(matches(reference, json.loads(item.payload)[field])
++                         for field in ("observation", "next_action")))
++    return tuple(item for item in materials if item.purpose == "self_review_context") + selected if selected else ()
+diff --git a/companion_v2/adapters/astrbot/model_wire.py b/companion_v2/adapters/astrbot/model_wire.py
+--- a/companion_v2/adapters/astrbot/model_wire.py
++++ b/companion_v2/adapters/astrbot/model_wire.py
+@@ -383 +383,2 @@
+-    value = strict_json(unwrap_code_fence(raw_text))
++    text = unwrap_code_fence(raw_text)
++    value = strict_json(text)
+@@ -388 +389 @@
+-        return ModelDraft(raw_text, ()), ()
++        return ModelDraft(text if wire.output_format == "content_authoring" else raw_text, ()), ()
+diff --git a/companion_v2/adapters/astrbot/provider.py b/companion_v2/adapters/astrbot/provider.py
+--- a/companion_v2/adapters/astrbot/provider.py
++++ b/companion_v2/adapters/astrbot/provider.py
+@@ -38,0 +39 @@
++STRUCTURED_TOOL_DESCRIPTION = "Return the final structured result for the current task."
+@@ -845 +846 @@
+-                    description="Return the final structured result for the current task.",
++                    description=STRUCTURED_TOOL_DESCRIPTION,
+@@ -984 +985,10 @@
+-                    payload.pop("response_format", None)
++                    rejected_format = payload.pop("response_format")
++                    if (self.kind == "openai" and wire.output_format == "content_authoring"
++                            and str(payload["model"]).lower().startswith("deepseek-")
++                            and rejected_format["type"] == "json_schema"):
++                        structured_tool = STRUCTURED_TOOL
++                        tools = self.tool_set_type(tools=[self.function_tool_type(
++                            name=structured_tool, description=STRUCTURED_TOOL_DESCRIPTION,
++                            parameters=rejected_format["json_schema"]["schema"], handler=None)])
++                        payload["tool_choice"] = {"type": "function", "function": {"name": structured_tool}}
++                        payload["thinking"] = {"type": "disabled"}
+@@ -1027,0 +1038,4 @@
++                    if self.kind == "openai":
++                        _, validated = decode_response(response, replace(wire, aliases={structured_tool: structured_tool}))
++                        if len(validated) != 1:
++                            raise ValueError("structured tool result must contain one call")
+diff --git a/companion_v2/conversation/content/authoring.py b/companion_v2/conversation/content/authoring.py
+--- a/companion_v2/conversation/content/authoring.py
++++ b/companion_v2/conversation/content/authoring.py
+@@ -105,0 +106,7 @@
++    if isinstance(raw, Mapping):
++        # Providers without strict JSON Schema sometimes choose these equivalent field names.
++        raw = dict(raw)
++        if "content" in raw and "body" not in raw:
++            raw["body"] = raw.pop("content")
++        if action == "draft" and "genre" in raw and "work_type" not in raw:
++            raw["work_type"] = raw.pop("genre")
+diff --git a/companion_v2/conversation/dated_private_history.py b/companion_v2/conversation/dated_private_history.py
+new file mode 100644
+--- /dev/null
++++ b/companion_v2/conversation/dated_private_history.py
+@@ -0,0 +1,102 @@
++"""Project dated private dialogue explicitly requested in the current turn."""
++
++from datetime import datetime, time, timedelta
++import re
++from zoneinfo import ZoneInfo
++
++from companion_v2.execution.models import TaskError, require, stamp
++from companion_v2.foundation.refs import ScopeKind
++from companion_v2.memory.time_intent import absolute_day_window, reminder_day_range
++
++from .native_history import body, reference, rows
++
++
++_ROUTINE = re.compile(
++    r"(?:一周|每周)(?:都)?(?:是)?(?:在)?(?:什么时候|哪(?:几)?[天日]|几点)"
++    r"(?P<topic>[\u3400-\u9fff]{2,10}?)(?=[吗么呢？?，,。]|$)"
++)
++_CHAT_LOOKUP = re.compile(
++    r"(?:翻|查|看|找|对照|统计).{0,18}(?:聊天|对话|私聊)"
++    r"|(?:聊天记录|私聊记录|我们.{0,6}(?:聊过|说过|都聊|聊了)).{0,18}(?:什么|哪句|时间|原话|原文)"
++)
++_RELATIVE_DAY = re.compile(r"(?:今天|昨天|前天|昨晚|昨早|今早|今晚)")
++_WEEKDAYS = "一二三四五六日"
++_MAX_ROWS = 64
++_MAX_ENTRIES = 12
++
++
++def _routine_topic(text):
++    return _ROUTINE.search(text) if "记得" in text or "聊天" in text else None
++
++
++def requests_dated_history(text):
++    return bool(_CHAT_LOOKUP.search(text) or _routine_topic(text))
++
++
++def dated_private_history(messages, context, native_input, before_input, *, at, timezone_name):
++    if context.scope.kind is not ScopeKind.PRIVATE:
++        return None
++    text = native_input.text.strip()
++    routine = _routine_topic(text)
++    lookup = _CHAT_LOOKUP.search(text)
++    if routine is None and lookup is None:
++        return None
++    received = min(native_input.at, at)
++    zone = ZoneInfo(timezone_name)
++    local_day = received.astimezone(zone).date()
++    window = absolute_day_window(text, received, timezone_name)
++    if window is None and lookup and (day := _RELATIVE_DAY.search(text)):
++        resolved = reminder_day_range(day[0], received, timezone_name)
++        start_day = datetime.fromisoformat(resolved["deadline_date"]).date()
++        start = datetime.combine(start_day, time.min, zone)
++        window = start, start + timedelta(days=1)
++
++    if routine is None and lookup and window is None:
++        previous = next((row for row in reversed(before_input) if row["speaker"] == "user"), None)
++        if previous and received - timedelta(minutes=10) <= datetime.fromisoformat(previous["at"]) < received:
++            routine = _ROUTINE.search(previous["text"])
++    topic = routine["topic"] if routine else ""
++    if window is None:
++        if not topic:
++            return None
++        # Include seven completed local days plus the elapsed part of today.
++        window = datetime.combine(local_day - timedelta(days=7), time.min, zone), received
++    start, end = window
++    cutoff = min(end, received) - timedelta(microseconds=1)
++    require(messages.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
++    selected = []
++    scanned = rows(messages.runtime, context, start=stamp(start), end=stamp(cutoff),
++                   kind="input" if topic else None, contains=topic or None, limit=_MAX_ROWS + 1)
++    for row in scanned[:_MAX_ROWS]:
++        try:
++            message = body(messages, reference(row), context, at)
++        except TaskError:
++            # A revoked, superseded or inaccessible source cannot support the answer.
++            continue
++        original = message["text"]
++        if topic and (_ROUTINE.search(original) or _CHAT_LOOKUP.search(original)):
++            continue
++        local = datetime.fromisoformat(message.get("received_at") or message["delivered_at"]).astimezone(zone)
++        selected.append({
++            "local_date": local.date().isoformat(),
++            "weekday": "周" + _WEEKDAYS[local.weekday()],
++            "local_time": local.strftime("%H:%M:%S"),
++            "speaker": message["role"],
++            "text": original[:400],
++            "truncated": len(original) > 400,
++            "observation_id": row["observation_id"],
++        })
++        if len(selected) > _MAX_ENTRIES:
++            break
++    result = {
++        "state": "found" if selected else "no_matching_original",
++        "timezone": timezone_name,
++        "from_local": start.isoformat(),
++        "until_local_exclusive": min(end, received).isoformat(),
++        "has_more": len(scanned) > _MAX_ROWS or len(selected) > _MAX_ENTRIES,
++        "entries": list(reversed(selected[:_MAX_ENTRIES])),
++    }
++    if topic:
++        result.update(topic=topic, evidence_kind="dated_user_messages", recurring_schedule=None)
++    return result
++
+diff --git a/companion_v2/conversation/native_history.py b/companion_v2/conversation/native_history.py
+--- a/companion_v2/conversation/native_history.py
++++ b/companion_v2/conversation/native_history.py
+@@ -5,0 +6 @@
++from companion_v2.memory.numbered_reminders import managed_turn
+@@ -26 +27 @@
+-def rows(runtime, context, *, start=None, end=None, kind=None, limit=32):
++def rows(runtime, context, *, start=None, end=None, kind=None, contains=None, limit=32):
+@@ -31 +32,2 @@
+-    where = ["n.context_key = ?", "n.delivery_state IN ('input_observed', 'send_returned')"]
++    where = ["n.context_key = ?", "n.delivery_state IN ('input_observed', 'send_returned')",
++             "NOT EXISTS (SELECT 1 FROM memory_numbered_reminder_turns m WHERE m.turn_id=n.turn_id)"]
+@@ -43,0 +46,4 @@
++    if contains is not None:
++        query += "JOIN sources AS original ON original.source_id = json_extract(n.source_json, '$.source_id') "
++        where.append("original.state = 'active' AND instr(json_extract(original.payload_json, '$'), ?) > 0")
++        values.append(contains)
+@@ -56,0 +63,2 @@
++    if managed_turn(messages.runtime, row["turn_id"]):
++        raise TaskError("native_history_managed_reminder", "use the current governed reminder rather than its old chat")
+diff --git a/companion_v2/conversation/native_observations.py b/companion_v2/conversation/native_observations.py
+--- a/companion_v2/conversation/native_observations.py
++++ b/companion_v2/conversation/native_observations.py
+@@ -14,0 +15 @@
++from companion_v2.memory.numbered_reminders import managed_turn, mark_turn, turn_intent
+@@ -194,0 +196,3 @@
++        numbered = turn_intent(self.runtime, context, native_input)
++        if numbered is not None:
++            mark_turn(self.runtime, turn_id, numbered)
+@@ -266 +270,3 @@
+-            if context.scope.kind is ScopeKind.PRIVATE and state in ("input_observed", "send_returned"):
++            private = context.scope.kind is ScopeKind.PRIVATE
++            numbered = private and managed_turn(self.runtime, turn_id)
++            if private and not numbered and state in ("input_observed", "send_returned"):
+@@ -271 +277 @@
+-            if kind == "input" and existing is None:
++            if kind == "input" and existing is None and not numbered:
+@@ -281 +287 @@
+-                if owner is not None:
++                if owner is not None and not numbered:
+@@ -285 +291 @@
+-                if awareness_enabled and awareness is not None:
++                if awareness_enabled and awareness is not None and not numbered:
+diff --git a/companion_v2/conversation/private_reply_context.py b/companion_v2/conversation/private_reply_context.py
+--- a/companion_v2/conversation/private_reply_context.py
++++ b/companion_v2/conversation/private_reply_context.py
+@@ -51,2 +51,3 @@
+-def capture_private_reply_context(messages, context, native_input, *, at, merged_inputs=()):
+-    """Read only authorized input observations and completed native send callbacks."""
++def capture_private_reply_context(messages, context, native_input, *, at, merged_inputs=(),
++                                  background_history=None):
++    """Build the private timeline from input observations and confirmed sends."""
+@@ -90,0 +92,20 @@
++    evidence = "native_send_return; recipient_read_unknown"
++    if background_history is not None:
++        # Use fresh deliveries in this exchange. Older contacts remain in background history.
++        previous_input = next((item["at"] for item in reversed(before)
++                               if item["speaker"] == "user" and _moment(item["at"]) < received), None)
++        proactive = background_history.proactive_reply_parts(context, now, since=previous_input)
++        if proactive:
++            for item in proactive:
++                (before if _moment(item["at"]) <= received else after).append(item)
++            for items, limit, remaining in ((before, 24, 3600), (after, 12, 1800)):
++                items.sort(key=lambda item: item["at"])
++                kept = []
++                for item in reversed(items[-limit:]):
++                    if remaining == 0:
++                        break
++                    text = item["text"][:remaining]
++                    kept.append({**item, "text": text})
++                    remaining -= len(text)
++                items[:] = reversed(kept)
++            evidence = "native_send_return; background_delivery_receipt; recipient_read_unknown"
+@@ -96 +117 @@
+-            "delivery_evidence": "native_send_return; recipient_read_unknown"}
++            "delivery_evidence": evidence}
+diff --git a/companion_v2/conversation/short_reply_anchor.py b/companion_v2/conversation/short_reply_anchor.py
+new file mode 100644
+--- /dev/null
++++ b/companion_v2/conversation/short_reply_anchor.py
+@@ -0,0 +1,347 @@
++"""Bind a stand-alone time or uncertainty answer to the preceding delivered question."""
++
++import re
++
++
++_NUMBER = r"[0-9０-９零〇一二两三四五六七八九十]{1,3}"
++_TIME = re.compile(
++    rf"(?P<approx>大概|大约|差不多|估计|可能|约)?"
++    rf"(?P<clock>(?:(?:今天|明天|后天)?(?:凌晨|早上|上午|中午|下午|傍晚|晚上)?)"
++    rf"{_NUMBER}(?:[到至—–\-～~、]{_NUMBER})?"
++    rf"(?:点(?:半|{_NUMBER}分)?|[：:][0-5][0-9]))"
++    r"(?P<around>左右|上下|多)?(?:(?P<tentative>吧)|呢|来着)?"
++)
++_RELATIVE_DAY = r"(?:今天|明天|后天|当天)"
++_UNKNOWN = re.compile(
++    rf"(?:我)?(?:(?:完全|真的)?(?:不知道|不清楚|没把握)|"
++    rf"(?:只能|就|想|先)?(?:等)?(?P<day>{_RELATIVE_DAY})?(?:到)?(?P<onsite>现场)"
++    rf"(?:再)?(?:看看|看|确认|问问|问))(?:了|吧|呢)?"
++)
++_QUESTION = re.compile(r"[^。！？!?；;\n]+[？?]")
++_DEPART = r"(?:出门|出去|出发|动身|启程)"
++_WHEN = r"(?:几点|什么时候|什么时间|多会儿)"
++_ARRIVAL = r"(?:到(?:家|站|那儿|那边)?|抵达)"
++_TIME_VERB = rf"(?:{_DEPART}|{_ARRIVAL})"
++_REPORT_TIME = r"(?:跟我说(?:一声|一下)?|告诉我|(?:说|报)(?:一声|一下|声))"
++_BARE_TIME_QUESTION = re.compile(
++    rf"(?P<question>(?:你(?:们)?|咱们|我们)?(?:今天|明天|后天)?(?:打算|准备|预计|大概)?"
++    rf"(?:{_WHEN}(?:能|会|要)?{_TIME_VERB}|{_TIME_VERB}(?:是|大概)?{_WHEN})(?:呀|啊|呢)?)"
++    rf"\s*(?P<report>{_REPORT_TIME})?\Z"
++)
++_INDIRECT_TIME = re.compile(r"问|说|告诉|提到|不知道|不清楚|不用|不必|别")
++_TIME_REQUEST_TAIL = re.compile(rf"^(?:{_REPORT_TIME}$|(?:说|报|给|告诉).{{0,10}}(?:几点|时间|时段|时辰))")
++_SELF_NOTE = re.compile(r"我(?:先|就|好|帮你|给你|会)?记(?:着|下|住|一下|下来|好)(?:了|就行)?")
++_LATE = re.compile(r"(?:我)?(?:可能|大概|估计|恐怕)?(?:会|要|得)?"
++                   r"(?:迟到|晚(?:到)?(?:一点儿?|一会儿?|点儿?))(?:了|吧|呢)?")
++_APPOINTMENT = re.compile(r"约(?:了|好|的|定|在|见)|说好|定在|碰头|集合|会合|见面")
++_CANCELLED = re.compile(r"没约|还没定|取消了|改期了|不去了")
++_CLOCK_MENTION = re.compile(rf"{_NUMBER}(?:点|[：:][0-5][0-9])")
++_ARRIVAL_QUESTION = re.compile(r"准点|准时|来得及|迟到|能.*到")
++_REPORT_WHEN_SET = re.compile(
++    rf"(?:时间(?:定下来|定了|定好|确定)|(?:定好|确定了?)时间)"
++    rf"(?:了|以后|之后|的话)?[，,。\s]*(?:再|就)?{_REPORT_TIME}"
++)
++_DEPART_TIME = re.compile(rf"{_DEPART}(?:的)?时间")
++_ARRIVE_TIME = re.compile(rf"(?:到达|{_ARRIVAL})(?:的)?时间")
++_OPEN_TIME = re.compile(r"还没(?:跟你)?说|没告诉你|还没定|没想好|还不确定|待定")
++_DATE = re.compile(r"(?:下|这|本)?(?:周|星期|礼拜)[一二三四五六日天末]|(?:大后|后|明|今)天|\d{1,2}月\d{1,2}[日号]")
++_SCHEDULE_ACTIVITY = re.compile(
++    rf"(?P<subject>我)?(?:(?:{_DATE.pattern})[ \t]*){{1,2}}(?:[，,][ \t]*)?"
++    r"(?P<activity>我?(?:想|准备|打算|计划|要)[^，,。！？；;\r\n]+)"
++    rf"[，,。；;]\s*(?:{_DEPART_TIME.pattern}|{_ARRIVE_TIME.pattern})"
++    rf"\s*(?:{_OPEN_TIME.pattern})(?:吧|呢)?"
++)
++_SCHEDULE_REFERENCE = re.compile(
++    r"[？?]|之前|原来|上次|昨天|改成|换到|挪到|改期|取消|还是那个|你记得|记一下|记住|帮我|提醒我|能不能|要不要|怎么|合适吗"
++)
++_NOTIFY_FRIEND = re.compile(
++    r"(?:(?:那就|那|你|还是|先|可以|再)\s*)*"
++    r"(?:(?:跟|给|和)(?:朋友|对方|他|她)(?:先)?|(?:晚点|晚到|迟到)(?:就|再|先)?)"
++    r"(?:说(?:一声|一下|声)|讲(?:一下|一声)|打个招呼)(?:吧|就行|就好|也行|就成)?"
++)
++_RUSH_NUDGE = re.compile(r"(?:路上)?(?:别|不用)(?:硬|太|特意|为了赶点)?(?:赶(?:路|时间|着去)?|跑太快)")
++_SENTENCE = re.compile(r"[^。！？!?；;\n]+[？?]?")
++_DEPART_QUESTION = re.compile(rf"{_WHEN}.{{0,10}}{_DEPART}|{_DEPART}.{{0,6}}{_WHEN}")
++_ARRIVE_QUESTION = re.compile(rf"{_WHEN}.{{0,8}}(?:到|抵达)|(?:到达|到站|抵达).{{0,6}}{_WHEN}")
++_WAIT_QUESTION = re.compile(r"(?:转车|换乘|转乘).{0,12}(?:等多久|等多长|等几分钟|等多少|间隔多久|间隔多长)")
++_RANGE = re.compile(r"[一二两三四五六七八九]{2}点|[到至—–\-～~、]")
++_DEPART_REPLY = re.compile(rf"{_DEPART}|点(?:半)?(?:左右)?(?:再)?走")
++_ARRIVE_REPLY = re.compile(r"抵达|到达|到站|能到|会到|到(?:了|家|那儿|那边|会场|呢|啊|吧|的|$)")
++_UNSUPPORTED_PLAN = re.compile(r"票|等你|接你|见面|我在|记(?:着|下了|住了)")
++_DURATION = re.compile(rf"{_NUMBER}(?:个)?(?:分钟|小时)|半(?:个)?小时")
++_WAIT_UNCERTAINTY = re.compile(
++    r"(?:说|算|拿)不准|说不定|不好(?:说|估|算)|难(?:说|估|算)|有变数"
++    r"|不(?:太)?(?:清楚|确定|知道)|没(?:个准数|谱|数|定)"
++)
++_WAIT_ONSITE = re.compile(r"现场|到站|到那(?:儿|边|里)|到了")
++_WAIT_NUDGE = re.compile(
++    r"^(?:(?:那就|那|你|还是|可以)\s*)*(?:先(?:看|查|问|找|留|买|去)|别|记得|最好|建议)"
++    r"|跟我说|告诉我"
++)
++_NEGATED_TIME = re.compile(r"不是|不(?:出门|出发|到|确定)|没(?:出门|出发|到|定)|别")
++_REPLY_BOUNDARY = re.compile(r"([，,。！？!?；;\n])")
++_FULL_STOP = "。！!？?… \t"
++
++
++def _answer(text):
++    return "" if "？" in text or "?" in text else text.strip().rstrip(_FULL_STOP)
++
++
++def short_reply_candidate(text):
++    value = _answer(text)
++    return bool(_TIME.fullmatch(value) or _UNKNOWN.fullmatch(value) or _LATE.fullmatch(value))
++
++
++def standalone_schedule(text):
++    """Recognize a new dated plan stated by the user, without resolving older plans."""
++    value = _answer(text)
++    if not value or "我" not in value or not _DATE.search(value) or _SCHEDULE_REFERENCE.search(value):
++        return False
++    return bool(_DEPART_TIME.search(value) or _ARRIVE_TIME.search(value)
++                or _APPOINTMENT.search(value) and _CLOCK_MENTION.search(value))
++
++
++def schedule_activity(text):
++    """Select the activity from a casual plan with an open departure or arrival time."""
++    if standalone_schedule(text) and (match := _SCHEDULE_ACTIVITY.fullmatch(_answer(text))):
++        activity = match["activity"]
++        return "我" + activity if match["subject"] and not activity.startswith("我") else activity
++    return ""
++
++
++def _latest_question(text):
++    for sentence in reversed(_SENTENCE.findall(text)):
++        sentence = sentence.strip()
++        quoted = any(char in sentence for char in "「『“」』”")
++        marked = sentence.endswith(("？", "?"))
++        if quoted:
++            if marked:
++                return ""
++            continue
++        clauses = re.split(r"\s*[，,]\s*", sentence[:-1] if marked else sentence)
++        if len(clauses) > 1 and _SELF_NOTE.fullmatch(clauses[-1]):
++            clauses.pop()
++        if len(clauses) > 1 and _TIME_REQUEST_TAIL.match(clauses[-1]):
++            clauses.pop()
++        clause = clauses[-1]
++        question = _BARE_TIME_QUESTION.search(clause)
++        if question and (question.start() == 0 or
++                         question["report"] and not _INDIRECT_TIME.search(clause[:question.start()])):
++            if marked and sentence[:-1] == question["question"]:
++                return sentence
++            return question["question"]
++        if marked:
++            if any(_BARE_TIME_QUESTION.fullmatch(clause) for clause in clauses[:-1]):
++                return clauses[-1] + sentence[-1]
++            return sentence
++    return ""
++
++
++def _transfer_question(before, last_sent):
++    continued = False
++    for row in reversed(before):
++        if row["speaker"] == "user":
++            if not _UNKNOWN.fullmatch(_answer(row["text"])):
++                return ""
++            continued = True
++        elif _QUESTION.search(row["text"]):
++            question = _latest_question(row["text"])
++            if (row["turn_id"] == last_sent or continued) and _WAIT_QUESTION.search(question):
++                return question
++            return ""
++    return ""
++
++
++def _last_exchange(timeline):
++    before = timeline["before_input"]
++    sent = timeline["last_sent_reply_turn_id"]
++    if (not before or not sent or sent.startswith("delivery:")
++            or before[-1]["turn_id"] != sent or before[-1]["speaker"] != "assistant"):
++        return [], ""
++    facts = [row for row in before if row["turn_id"] == sent and row["speaker"] == "user"]
++    reply = "\n".join(row["text"] for row in before
++                      if row["turn_id"] == sent and row["speaker"] == "assistant")
++    return facts, reply
++
++
++def _appointment_basis(timeline):
++    facts, reply = _last_exchange(timeline)
++    question = _latest_question(reply)
++    if question and not (_ARRIVE_QUESTION.search(question) or _ARRIVAL_QUESTION.search(question)):
++        return []
++    report = "\n".join(row["text"] for row in facts)
++    if _APPOINTMENT.search(report) and _CLOCK_MENTION.search(report) and not _CANCELLED.search(report):
++        return facts
++    return []
++
++
++def bind_short_reply(timeline):
++    """Retain the actual question and the user's certainty without promoting a guess."""
++    inputs = timeline["current_inputs"]
++    if len(inputs) != 1:
++        return None
++    answer = _answer(inputs[0]["text"])
++    if _LATE.fullmatch(answer):
++        basis = _appointment_basis(timeline)
++        if basis:
++            return {"slot": "赴约时间", "certainty": "relative", "basis": basis}
++        return None
++    time = _TIME.fullmatch(answer)
++    if time is None and not _UNKNOWN.fullmatch(answer):
++        return None
++    sent = timeline["last_sent_reply_turn_id"]
++    before = timeline["before_input"]
++    if time is None:
++        question = _transfer_question(before, sent)
++        if question:
++            return {"question": question, "slot": "转车等待时间", "answer": inputs[0]["text"], "certainty": "unknown"}
++        return None
++    parts = [row for row in before if row["speaker"] == "assistant" and row["turn_id"] == sent]
++    question = _latest_question("\n".join(row["text"] for row in parts))
++    if not parts or any(row["speaker"] == "user" and row["at"] > parts[-1]["at"] for row in before):
++        return None
++    departure, arrival = bool(_DEPART_QUESTION.search(question)), bool(_ARRIVE_QUESTION.search(question))
++    basis = {}
++    if not question or _REPORT_WHEN_SET.search(question):
++        reports, reply = _last_exchange(timeline)
++        lead = "\n".join(row["text"] for row in reports)
++        if not (_REPORT_WHEN_SET.search(reply) or not question and _OPEN_TIME.search(lead)):
++            return None
++        departure = bool(_DEPART_TIME.search(lead) or _DEPART_QUESTION.search(lead))
++        arrival = bool(_ARRIVE_TIME.search(lead) or _ARRIVE_QUESTION.search(lead))
++        basis = {"basis": reports}
++    if departure == arrival:
++        return None
++    clock = time["clock"]
++    hour = re.search(r"([0-9０-９]{2})(?:点|[：:])", clock)
++    certainty = "stated"
++    if hour and int(hour[1]) > 23:
++        certainty = "unclear"
++    elif time["approx"] or time["around"] or time["tentative"] or _RANGE.search(clock):
++        certainty = "estimate"
++    return {"question": question, "slot": "出门时间" if departure else "到达时间",
++            "answer": inputs[0]["text"], "clock": clock, "certainty": certainty,
++            "approx": time["approx"] or "", "around": time["around"] or "", **basis}
++
++
++def focus_short_reply(timeline, anchor):
++    """Show the answered question and the user's facts once in the request."""
++    inputs = timeline["current_inputs"]
++    if len(inputs) != 1 or timeline["after_input"] or not short_reply_candidate(inputs[0]["text"]):
++        return None
++    if anchor and "basis" in anchor:
++        return {**timeline, "before_input": anchor["basis"], "last_sent_reply_turn_id": None}
++    if _LATE.fullmatch(_answer(inputs[0]["text"])):
++        return None
++    before = timeline["before_input"]
++    last_sent = timeline["last_sent_reply_turn_id"]
++    if not last_sent or last_sent.startswith("delivery:"):
++        return None
++    for index in range(len(before) - 1, -1, -1):
++        row = before[index]
++        if row["speaker"] != "assistant":
++            continue
++        question = _latest_question(row["text"])
++        if anchor:
++            if question != anchor["question"]:
++                continue
++        elif row["turn_id"] != last_sent or not question or any(
++                part["speaker"] == "user" for part in before[index + 1:]):
++            return None
++        exchange = [part for part in before[:index]
++                    if part["speaker"] == "user" and part["turn_id"] == row["turn_id"]]
++        exchange.append({**row, "text": question})
++        exchange.extend(part for part in before[index + 1:] if part["speaker"] == "user")
++        return {**timeline, "before_input": exchange,
++                "last_sent_reply_turn_id": last_sent if last_sent == row["turn_id"] else None}
++    return None
++
++
++def grounded_short_reply(text, anchor):
++    """Keep a grounded acknowledgement and leave unsupported new actions out."""
++    if anchor["slot"] == "转车等待时间":
++        return _grounded_wait_reply(text, anchor["answer"])
++    if anchor["certainty"] == "relative":
++        return _without_late_nudges(text)
++    chunks = _REPLY_BOUNDARY.split(text.strip(), maxsplit=1)
++    head = chunks[0].strip()
++    stop = chunks[1] if len(chunks) > 1 else ""
++    if head in ("嗯", "哦", "好", "行") and stop in ("，", ",") and len(chunks) == 3:
++        tail = _REPLY_BOUNDARY.split(chunks[2], maxsplit=1)
++        head += stop + tail[0].strip()
++        stop = tail[1] if len(tail) > 1 else ""
++    valid = stop not in ("？", "?") and not _UNSUPPORTED_PLAN.search(head)
++    departure = anchor["slot"] == "出门时间"
++    clock = anchor["clock"]
++    if anchor["certainty"] == "unclear":
++        return f"你说的「{clock}」是指出门几点？" if departure else f"你说的「{clock}」是指几点到？"
++    expected, other = (_DEPART_REPLY, _ARRIVE_REPLY) if departure else (_ARRIVE_REPLY, _DEPART_REPLY)
++    # Preserve a conversational reaction that makes no clock or schedule claim.
++    if not (_CLOCK_MENTION.search(text) or _UNSUPPORTED_PLAN.search(text)
++            or expected.search(text) or other.search(text) or _DURATION.search(text)
++            or re.search(r"[？?]", text) or any(
++                _WAIT_NUDGE.search(clause.strip()) for clause in _REPLY_BOUNDARY.split(text)[::2])):
++        return text
++    role = expected.search(head)
++    if (valid and clock in head and role and not other.search(head) and not _NEGATED_TIME.search(head)
++            and (head.rstrip("了呀呢吧啊哦 ").endswith(clock)
++                 or not head[role.end():].strip("了呀呢吧啊哦 "))):
++        if (anchor["certainty"] != "estimate" or _RANGE.search(clock)
++                or re.search(r"大概|大约|差不多|约|估计|可能|左右|上下|吧$", head)):
++            return head + ("。" if stop in ("，", ",", "；", ";", "\n") else stop)
++    approx = anchor.get("approx", "")
++    around = anchor.get("around", "")
++    if anchor["certainty"] == "estimate" and not (approx or around or _RANGE.search(clock)):
++        approx = "大概"
++    return approx + clock + around + ("出门。" if departure else "到。")
++
++
++def _without_late_nudges(text):
++    pieces = _REPLY_BOUNDARY.split(text.strip())
++    kept = []
++    removed = False
++    for index in range(0, len(pieces), 2):
++        clause = pieces[index].strip()
++        if _NOTIFY_FRIEND.fullmatch(clause) or _RUSH_NUDGE.fullmatch(clause):
++            removed = True
++        else:
++            kept.extend(pieces[index:index + 2])
++    if not removed:
++        return text
++    reply = "".join(kept).strip().rstrip("，,；;")
++    if reply.strip(_FULL_STOP + "，,；;") in ("", "嗯", "哦", "好", "行"):
++        return text
++    if reply[-1] not in "。！？!?…":
++        reply += "。"
++    return reply
++
++
++def _grounded_wait_reply(text, user_answer):
++    answer = _UNKNOWN.fullmatch(_answer(user_answer))
++    day = answer["day"]
++    onsite = answer["onsite"]
++    pieces = _REPLY_BOUNDARY.split(text.strip())
++    grounded_end = 0
++    for index in range(0, len(pieces), 2):
++        clause = pieces[index].strip()
++        stop = pieces[index + 1] if index + 1 < len(pieces) else ""
++        if not clause:
++            continue
++        place = _WAIT_ONSITE.search(clause)
++        if (stop in ("？", "?") or _WAIT_QUESTION.search(clause)
++                or _UNSUPPORTED_PLAN.search(clause) or _DURATION.search(clause)
++                or _WAIT_NUDGE.search(clause) or (place and not onsite)
++                or any(mentioned != day for mentioned in re.findall(_RELATIVE_DAY, clause))):
++            break
++        if (_WAIT_UNCERTAINTY.search(clause)
++                or (place and re.search(r"再看|才(?:能)?知道|才能(?:确认|确定)", clause))):
++            grounded_end = index + 2
++    else:
++        if grounded_end:
++            return text
++    if grounded_end:
++        head = "".join(pieces[:grounded_end]).rstrip(" \t\r\n，,；;")
++        return head if head.endswith(("。", "！", "!")) else head + "。"
++    if onsite:
++        return f"那得{day or ''}到现场才知道。"
++    return "那段时间还没个准数。"
+diff --git a/companion_v2/conversation/state_context.py b/companion_v2/conversation/state_context.py
+--- a/companion_v2/conversation/state_context.py
++++ b/companion_v2/conversation/state_context.py
+@@ -24 +24 @@
+-    def capture(self, context, at):
++    def capture(self, context, at, *, include_simulation=True):
+@@ -26,3 +26,3 @@
+-            return self._capture(context, at)
+-
+-    def _capture(self, context, at):
++            return self._capture(context, at, include_simulation=include_simulation)
++
++    def _capture(self, context, at, *, include_simulation=True):
+@@ -52 +52 @@
+-            if settings.get("enabled"):
++            if include_simulation and settings.get("enabled"):
+diff --git a/companion_v2/conversation/style_context.py b/companion_v2/conversation/style_context.py
+--- a/companion_v2/conversation/style_context.py
++++ b/companion_v2/conversation/style_context.py
+@@ -17,0 +18 @@
++import unicodedata
+@@ -58 +59 @@
+-    def capture(self, context, at, *, policy=None, channel=None):
++    def capture(self, context, at, *, policy=None, channel=None, private_input=None):
+@@ -79 +80 @@
+-                                                   decay_hours, channel=channel)
++                                                   decay_hours, channel=channel, private_input=private_input)
+@@ -141 +142 @@
+-    def _ordered(self, context, at, rules_per_turn, candidate_limit, decay_hours, *, channel):
++    def _ordered(self, context, at, rules_per_turn, candidate_limit, decay_hours, *, channel, private_input=None):
+@@ -180,0 +182,2 @@
++        if private_input is not None:
++            private_input = " ".join(unicodedata.normalize("NFKC", private_input).casefold().split())
+@@ -218,0 +222,8 @@
++                    if eligible and channel == "private" and private_input is not None:
++                        keywords = applicability["keywords"]
++                        # Private core replies have no semantic decision before this projection.
++                        # A scoped rule needs a concrete cue in this input, before rotation.
++                        eligible = (any(len(word) >= 2 and word.casefold() in private_input for word in keywords)
++                                    if keywords else applicability["intent"] == "any"
++                                    and applicability["relationship_stages"] == ["any"]
++                                    and applicability["emotion_gates"] == ["any"])
+diff --git a/companion_v2/delivery/history.py b/companion_v2/delivery/history.py
+--- a/companion_v2/delivery/history.py
++++ b/companion_v2/delivery/history.py
+@@ -174,0 +175,22 @@
++
++    def proactive_reply_parts(self, context, at, *, since):
++        """Read confirmed proactive parts for the current private reply window."""
++        with validation_batch(self.runtime, at), self.validation_scope():
++            self._authorize(context, "conversation.reply", at)
++            reset = boundary(self.runtime, context.scope)
++            rows = self.runtime.read_all("""SELECT delivery_id, payload_hash, receipt_ref, delivered_at
++                FROM background_deliveries
++                WHERE origin_key = ? AND owner = 'proactive.contact' AND state = 'delivered'
++                  AND delivered_at > ? AND delivered_at <= ? AND rowid > ?
++                ORDER BY delivered_at DESC, rowid DESC LIMIT 36""",
++                (context.key, since or "", stamp(at), reset["background_sequence"] if reset else 0))
++            parts = []
++            for row in reversed(rows):
++                try:
++                    item = self._body(self.reference(row), context, at, round_metadata=True)
++                except TaskError:
++                    continue
++                if item["text"].strip():
++                    parts.append({"speaker": "assistant", "text": item["text"].strip()[:1600],
++                                  "at": item["delivered_at"], "turn_id": item["_history_round"]})
++            return parts
+diff --git a/companion_v2/identity_policy/object_access.py b/companion_v2/identity_policy/object_access.py
+--- a/companion_v2/identity_policy/object_access.py
++++ b/companion_v2/identity_policy/object_access.py
+@@ -59,0 +60,4 @@
++    # The native reminder adapter verifies the exact identifier and preserves
++    # the owner's actual correction/forget message as durable evidence.
++    ActionDefinition("memory.numbered.control", ("memory",), shareable=False,
++                     private_owner_without_grant=True),
+diff --git a/companion_v2/memory/numbered_reminders.py b/companion_v2/memory/numbered_reminders.py
+new file mode 100644
+--- /dev/null
++++ b/companion_v2/memory/numbered_reminders.py
+@@ -0,0 +1,292 @@
++"""Owner-scoped reminders resolved by their subject or the current handoff."""
++
++from dataclasses import dataclass, replace
++from datetime import date, timedelta
++from difflib import SequenceMatcher
++import json
++import re
++from zoneinfo import ZoneInfo
++
++from companion_v2.execution.models import TaskError, digest, require, stamp
++from companion_v2.foundation.refs import ScopeKind
++from .access import MemoryAccess
++from .models import AtomRef, owner_key
++from .time_intent import mentions_reminder_day, reminder_day_range
++
++
++EVENT_KEY = "_companion_v2_numbered_reminder"
++PREDICATE = "编号提醒截止日"
++SUBMIT = "memory.proposal.submit"
++FORGET = "memory.forget"
++CONTROL = "memory.numbered.control"
++
++_REF = re.compile(r"(?<![A-Za-z0-9-])(?=[A-Za-z0-9-]{2,40}(?![A-Za-z0-9-]))"
++                  r"(?=[A-Za-z0-9-]*[0-9])[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+(?![A-Za-z0-9-])")
++_ADD = re.compile(r"^(?:对了[，,]\s*)?(?:请\s*)?(?:你\s*)?(?:帮我\s*)?(?:记一下|记下来|记下|记住|记着)")
++_CORRECT = re.compile(r"^(?:请\s*)?(?:更正|纠正|修改|只把|把)")
++_FORGET = re.compile(r"^(?:请\s*)?(?:帮我\s*)?(?:只\s*)?(?:忘掉|忘记|遗忘)")
++_DATE_CHANGE = re.compile(r"(?:日期|截止日|期限).{0,10}?(?:改为|改到|改成|调整为|更正为)")
++_ASK = re.compile(r"什么|哪天|哪日|几号|哪一[天日]|记得|记不记得|查[一下看]|还有效|过期|以哪")
++_LINK = re.compile(r"(?:截止|到期|之前|以前|以内|之内|当天)[，,：:\s]*")
++_MOVE = re.compile(r"改(?:到|为|成)|挪到|推(?:迟)?到|延到|换到")
++_REMINDER_REFERENCE = re.compile(r"提醒|那条|这条|那件(?:事)?|这件(?:事)?|那事|这事")
++_RECALL = re.compile(r"还记得|记不记得|让你记|记的.{0,8}(?:事|条)|(?:原来|原定|现在).{0,4}(?:算哪天|哪天|几号)|什么时候")
++_HANDOFF = re.compile(r"^(?:刚(?:刚|才)?让你记的(?:那条|那件事)|(?:那|所以)?现在(?:算|是|改成)?(?:哪天|几号)|"
++                      r"(?:对了[，,]\s*)?(?:把)?(?:那条|这条|那件事|这件事|那事)|你还记得(?:刚刚|刚才)?那(?:条|件))")
++_FORGET_TAIL = re.compile(r"(?:帮我|就|可以|你把它)?(?:忘掉(?:吧)?|忘了吧|别记了|不用记了|不用再记了)(?:[，。！!\s]|$)")
++_SUBJECT_HINT = re.compile(r"(?:你还记得|你还|关于|更正一下[，, ]*|把|^)([\u3400-\u9fff]{2,36})(?:原先|之前)?(?:那件事|那条|那事|的提醒)")
++_FACT_SCOPE = "json_extract(record_json, '$.proposal.predicate') = ?"
++
++
++@dataclass(frozen=True)
++class Intent:
++    key: str
++    operation: str
++    target: str = ""
++    ambiguous: bool = False
++
++    @property
++    def action(self):
++        if self.ambiguous or not self.fact_key:
++            return None
++        return {"add": SUBMIT, "correct": SUBMIT, "forget": FORGET}.get(self.operation)
++
++    @property
++    def fact_key(self):
++        return self.target or (digest(["personal", "self", PREDICATE, {"reminder_key": self.key}]) if self.key else "")
++
++
++def request_intent(text):
++    text = text.strip()
++    key_matches = {match.upper() for match in _REF.findall(text)}
++    reminder = bool(_REMINDER_REFERENCE.search(text))
++    if len(key_matches) == 1 and ("提醒" in text or "截止" in text):
++        key, = key_matches
++        if _FORGET.match(text):
++            return Intent(key, "forget")
++        if _CORRECT.match(text) and _DATE_CHANGE.search(text):
++            return Intent(key, "correct")
++        if _ADD.match(text):
++            return Intent(key, "add")
++        if _ASK.search(text):
++            return Intent(key, "read")
++    if key_matches:
++        return None
++
++    if _ADD.match(text) and mentions_reminder_day(text):
++        return Intent("", "add")
++    if reminder and not text.startswith(("我忘了", "我忘记了")) and (
++            _FORGET.match(text) or _FORGET_TAIL.search(text)):
++        return Intent("", "forget")
++    move = _MOVE.search(text)
++    if move and (reminder or _HANDOFF.match(text)) and mentions_reminder_day(text[move.end():]):
++        if not re.search(r"要不要|怎么|为什么|要不然|是不是要|我已经", text[:move.start()]):
++            return Intent("", "correct")
++    if _HANDOFF.match(text) and (_ASK.search(text) or _RECALL.search(text)):
++        return Intent("", "read")
++    if reminder and (_RECALL.search(text) or re.search(r"截止|期限|最晚", text) and _ASK.search(text)):
++        return Intent("", "read")
++    return None
++
++
++def _previous_turn(runtime, context, at):
++    return runtime.read_one(
++        """SELECT r.fact_key, t.input_observation_id FROM conversation_native_turns t
++           LEFT JOIN memory_numbered_reminder_turns r ON r.turn_id=t.turn_id
++           WHERE t.context_key=? AND t.observed_at >= ? AND t.observed_at < ?
++             AND t.input_observation_id IS NOT NULL AND t.generation_state='completed'
++           ORDER BY t.observed_at DESC, t.rowid DESC LIMIT 1""",
++        (context.key, stamp(at - timedelta(minutes=45)), stamp(at)))
++
++
++def turn_intent(runtime, context, native_input):
++    """Bind a private reminder by name, or by an unbroken recent handoff."""
++    if context.scope.kind is not ScopeKind.PRIVATE:
++        return None
++    text = native_input.text
++    intent = request_intent(text)
++    if intent is None or intent.key:
++        return intent
++    if intent.operation == "add":
++        return replace(intent, key="auto:" + digest([context.key, native_input.event_id]))
++
++    previous = _previous_turn(runtime, context, native_input.at)
++    previous_key = previous["fact_key"] if previous and previous["fact_key"] else ""
++    hint = _SUBJECT_HINT.search(text)
++    hint = hint[1].strip() if hint else ""
++    hint = re.sub(r"(?:原先|之前)$", "", hint)
++    if hint in ("刚才", "刚刚", "你记的", "刚让你记的", "我让你记的"):
++        hint = ""
++    if not hint and _HANDOFF.match(text) and previous_key:
++        return replace(intent, target=previous_key)
++
++    if hint or not _HANDOFF.match(text):
++        source = re.sub(r"[^\w\u3400-\u9fff]", "", hint or text).casefold()
++        rows = runtime.read_all(
++            "SELECT fact_key, record_json FROM memory_atoms WHERE owner_key=? AND state='active' AND "
++            + _FACT_SCOPE + " ORDER BY updated_at DESC LIMIT 64", (owner_key(context), PREDICATE))
++        matches = []
++        for row in rows:
++            body = json.loads(row["record_json"])["proposal"]["representation"]
++            body = re.sub(r"[^\w\u3400-\u9fff]", "", body).casefold()
++            overlap = SequenceMatcher(None, source, body, autojunk=False).find_longest_match().size
++            if (hint and source and source in body) or overlap >= 4:
++                matches.append(row["fact_key"])
++        if len(matches) == 1:
++            return replace(intent, target=matches[0])
++        if len(matches) > 1:
++            return replace(intent, ambiguous=True)
++
++    # When the current private handoff already covered a reminder, leave a
++    # subsequent lookup on the native path even after the atom was forgotten.
++    if previous_key and intent.operation == "read":
++        closed = runtime.read_one("SELECT state FROM memory_atoms WHERE owner_key=? AND fact_key=?",
++                                  (owner_key(context), previous_key))
++        if closed is not None and closed["state"] != "active" and hint:
++            # Compare the current subject to the immediately preceding forget
++            # request without reopening a forgotten value or passing history to the model.
++            prior = runtime.read_one("SELECT payload_json FROM sources WHERE source_id=?",
++                                     (previous["input_observation_id"],))
++            prior_text = json.loads(prior["payload_json"]) if prior else ""
++            prior_intent = request_intent(prior_text)
++            if prior_intent is not None and prior_intent.operation == "forget" and hint in prior_text:
++                return replace(intent, target=previous_key)
++    if intent.operation == "forget" or (intent.operation == "correct" and "提醒" in text):
++        return intent
++    return None
++
++
++def managed_input_texts(runtime, context):
++    return {json.loads(row["payload_json"]).strip() for row in runtime.read_all(
++        """SELECT s.payload_json FROM conversation_native_observations n
++           JOIN memory_numbered_reminder_turns m ON m.turn_id=n.turn_id
++           JOIN sources s ON s.source_id=json_extract(n.source_json,'$.source_id')
++             AND s.lineage_id=json_extract(n.source_json,'$.version.lineage_id')
++             AND s.source_revision=json_extract(n.source_json,'$.version.revision')
++           WHERE n.context_key=? AND n.kind='input'
++           ORDER BY n.observed_at DESC LIMIT 512""", (context.key,))}
++
++
++def managed_turn(runtime, turn_id):
++    return runtime.read_one("SELECT 1 FROM memory_numbered_reminder_turns WHERE turn_id = ?",
++                            (turn_id,)) is not None
++
++
++def mark_turn(runtime, turn_id, intent):
++    with runtime.transaction() as db:
++        db.execute("INSERT OR IGNORE INTO memory_numbered_reminder_turns VALUES (?, ?)",
++                   (turn_id, intent.fact_key))
++
++
++def matching_head(memory, context, intent):
++    return memory.runtime.read_one(
++        """SELECT atom_id, revision, state FROM memory_atoms
++           WHERE owner_key = ? AND fact_key = ?
++           ORDER BY (state = 'active') DESC, revision DESC LIMIT 1""",
++        (owner_key(context), intent.fact_key))
++
++
++def current_reminder(memory, context, intent, at, timezone_name):
++    with memory.runtime.read_snapshot():
++        memory.writer.access.check(context)
++        head = matching_head(memory, context, intent)
++        if head is None or head["state"] != "active":
++            return None
++        fact = require(memory.writer.read(context, AtomRef(head["atom_id"], head["revision"])))
++        due = date.fromisoformat(fact["object"])
++        evidence = fact["evidence"][-1]["source"]
++        return {"description": fact["representation"],
++                "deadline_date": due.isoformat(), "atom_id": fact["atom_id"], "revision": fact["revision"],
++                "source_id": evidence["source_id"],
++                "reminder_status": "expired" if due < at.astimezone(ZoneInfo(timezone_name)).date() else "scheduled"}
++
++
++def native_arguments(memory, context, intent, captured, source_text, handle, timezone_name):
++    """Bind each model tool call to the authenticated message and its exact atom."""
++    original = request_intent(source_text)
++    if original is None or original.operation != intent.operation or (original.key and original.key != intent.key):
++        raise TaskError("reminder_source_mismatch", "the original private message must authorize this reminder operation")
++    head = matching_head(memory, context, intent)
++    if intent.operation != "add" and (head is None or head["state"] != "active"):
++        raise TaskError("reminder_not_active", "there is no active reminder with this number")
++    if intent.operation == "forget":
++        return {"atom_id": head["atom_id"], "expected_revision": head["revision"], "evidence_handles": [handle]}
++    if intent.operation == "add" and head is not None:
++        raise TaskError("reminder_number_used", "use a new reminder number or explicitly correct this reminder")
++    change = (_DATE_CHANGE.search(source_text) or _MOVE.search(source_text)) if intent.operation == "correct" else None
++    dated = source_text[change.end():] if change else source_text
++    window = reminder_day_range(dated, captured.source.issued_at, timezone_name)
++    if "deadline_date" not in window:
++        raise TaskError("reminder_date_missing", "a numbered reminder needs an explicit deadline")
++    if head is None:
++        # Prefer the action following an explicit deadline, and preserve other
++        # original wording as evidence rather than guessing a separate fact.
++        parts = _LINK.split(window["action_text"], maxsplit=1)
++        action_text = _ADD.sub("", parts[-1], count=1).strip("，,：: ")
++        action_text = re.sub(r"^(?:(?:原本|本来|原定)[，,\s]*)?(?:得|要|应该|记得)?\s*(?=把|去|给)", "", action_text)
++        sentence = re.split(r"[。！？\n]", action_text, maxsplit=1)[0].strip()
++        if not sentence:
++            raise TaskError("reminder_description_missing", "a numbered reminder needs an explicit action")
++        representation = sentence
++    else:
++        current = require(memory.writer.read(context, AtomRef(head["atom_id"], head["revision"])))
++        representation = current["representation"]
++    record_key = intent.key if head is None else current["qualifiers"]["reminder_key"]
++    proposal = {"operation": intent.operation, "predicate": PREDICATE,
++                "object": window["deadline_date"], "representation": representation,
++                "qualifiers": {"reminder_key": record_key}, "evidence_handles": [handle], "single_value": True}
++    if head is not None:
++        proposal.update(target_atom_id=head["atom_id"], expected_revision=head["revision"])
++    return {"proposal": proposal}
++
++
++class _NumberedReminderAccess(MemoryAccess):
++    """Delegate only the authenticated owner action for this admitted request."""
++
++    def __init__(self, base, context, operation):
++        super().__init__(base.tasks, base.policy, settings=base.settings)
++        self.context_key = context.key
++        self.action = {"correct": "memory.correct", "forget": "memory.forget"}[operation]
++
++    def check(self, context, action="memory.read", *, at=None):
++        if context.key != self.context_key:
++            raise TaskError("reminder_context_mismatch", "reminder control cannot move to another scope")
++        return super().check(context, CONTROL if action == self.action else action, at=at)
++
++    def authorize(self, resolved, *, scope, capability, observed_at):
++        return super().authorize(resolved, scope=scope,
++            capability=CONTROL if capability == self.action else capability, observed_at=observed_at)
++
++
++def execute_mutation(native, context, intent, turn_id, call_id, args):
++    if intent.operation == "add":
++        return native.execute(context, turn_id, call_id, intent.action, args)
++    # Keep the normal MemoryTools/Writer validation, CAS, revision, suppression
++    # and receipts. Only this validated, source-bound invocation gets the
++    # narrower private-owner permission; no generic grant is published.
++    from copy import copy
++    from .query import MemoryQuery
++    from .tools import MemoryTools
++
++    memory = copy(native.memory)
++    writer = copy(memory.writer)
++    writer.access = _NumberedReminderAccess(writer.access, context, intent.operation)
++    writer.sources = writer.access.sources
++    memory.writer, memory.query = writer, MemoryQuery(writer)
++    return MemoryTools(memory, native.messages).execute(context, turn_id, call_id, intent.action, args)
++
++
++def render_current(view, intent, text, today):
++    if intent.ambiguous:
++        return "你说的是哪件？"
++    if view is None:
++        return "那条我查不到了。"
++    due = date.fromisoformat(view["deadline_date"])
++    year = f"{due.year}年" if due.year != today.year else ""
++    day = f"{year}{due.month}月{due.day}日"
++    expired = view["reminder_status"] == "expired"
++    if re.fullmatch(r"(?:那|所以)?现在(?:算|是|改成)?(?:哪天|几号)[？?。]?", text.strip()):
++        suffix = "，已经过了" if expired else f"，周{'一二三四五六日'[due.weekday()]}"
++        return day + suffix + "。"
++    when = f"{day}截止，已经过了" if expired else f"最晚{day}"
++    return f"是{view['description']}那件。{when}。"
+diff --git a/companion_v2/memory/recall_objects.py b/companion_v2/memory/recall_objects.py
+--- a/companion_v2/memory/recall_objects.py
++++ b/companion_v2/memory/recall_objects.py
+@@ -96,0 +97 @@
++        from .numbered_reminders import managed_turn
+@@ -99,0 +101,2 @@
++            return None
++        if managed_turn(self.runtime, row["turn_id"]):
+diff --git a/companion_v2/memory/time_intent.py b/companion_v2/memory/time_intent.py
+--- a/companion_v2/memory/time_intent.py
++++ b/companion_v2/memory/time_intent.py
+@@ -62,0 +63,61 @@
++
++
++_TWO_DAY_REMINDER = re.compile(r"(?:今明两[天日]|今天和明天)(?:之内|以内|内)?")
++_RELATIVE_DAY = re.compile(r"[今明昨](?:天|日|早|晚)|[前后]天")
++_WEEK_DAY = re.compile(r"(?:这|本|下|上)?(?:周|星期)(?P<day>[一二三四五六日天])")
++_WEEKDAY_INDEX = {value: index for index, value in enumerate("一二三四五六日")} | {"天": 6}
++
++
++def mentions_reminder_day(text):
++    return any(pattern.search(text) for pattern in
++               (_TWO_DAY_REMINDER, _DATED, _MONTH_DAY, _RELATIVE_DAY, _WEEK_DAY))
++
++
++def reminder_day_range(text: str, message_time: datetime, timezone_name: str) -> dict[str, str]:
++    """Resolve the reminder's calendar dates using the original message's local day."""
++    match = _TWO_DAY_REMINDER.search(text)
++    local_day = message_time.astimezone(ZoneInfo(timezone_name)).date()
++    if match is None:
++        absolute = _DATED.search(text) or _MONTH_DAY.search(text)
++        if absolute is None:
++            relative = _RELATIVE_DAY.search(text)
++            weekday = _WEEK_DAY.search(text)
++            match = min((item for item in (relative, weekday) if item is not None),
++                        key=lambda item: item.start(), default=None)
++            if match is None:
++                return {"text": text}
++            if match is relative:
++                offset = {"前": -2, "昨": -1, "今": 0, "明": 1, "后": 2}[match[0][0]]
++            else:
++                target = _WEEKDAY_INDEX[match["day"]]
++                prefix = match[0][0]
++                if prefix in "这本下上":
++                    week = {"这": 0, "本": 0, "下": 1, "上": -1}[prefix]
++                    offset = target - local_day.weekday() + 7 * week
++                else:
++                    offset = (target - local_day.weekday()) % 7
++            last_day = local_day + timedelta(days=offset)
++            written = f"{last_day.year}年{last_day.month}月{last_day.day}日"
++            return {"text": text[:match.start()] + written + text[match.end():],
++                    "action_text": text[:match.start()] + text[match.end():],
++                    "date_range_start": last_day.isoformat(), "deadline_date": last_day.isoformat(),
++                    "timezone": timezone_name}
++        try:
++            last_day = date(int(absolute.groupdict().get("year") or local_day.year),
++                            _number(absolute["month"]), _number(absolute["day"]))
++        except (TypeError, ValueError):
++            return {"text": text}
++        return {"text": text, "action_text": text[:absolute.start()] + text[absolute.end():],
++                "date_range_start": last_day.isoformat(),
++                "deadline_date": last_day.isoformat(), "timezone": timezone_name}
++    last_day = local_day + timedelta(days=1)
++    start = f"{local_day.year}年{local_day.month}月{local_day.day}日"
++    year = f"{last_day.year}年" if last_day.year != local_day.year else ""
++    end = f"{year}{last_day.month}月{last_day.day}日"
++    return {
++        "text": text[:match.start()] + f"{start}至{end}（最晚{end}当天）" + text[match.end():],
++        "action_text": text[:match.start()] + text[match.end():],
++        "date_range_start": local_day.isoformat(),
++        "deadline_date": last_day.isoformat(),
++        "timezone": timezone_name,
++    }
+diff --git a/companion_v2/proactive/budget.py b/companion_v2/proactive/budget.py
+--- a/companion_v2/proactive/budget.py
++++ b/companion_v2/proactive/budget.py
+@@ -194,2 +194,6 @@
+-        # Pending drafts reserve a place. An unresolved wire effect continues to
+-        # reserve it until a trusted receipt resolves what actually happened.
++        # Pending drafts reserve a place, and an unresolved wire effect keeps
++        # reserving it until a trusted receipt says what actually happened. The
++        # allowance itself is a local-day budget, so an unresolved hold only
++        # reserves inside the day that created it: a wire effect that stays
++        # unknown for days (a lost receipt) must never consume every later day's
++        # allowance and silently cut the contact rate.
+@@ -201 +205,2 @@
+-            AND (d.state IN ('pending', 'dispatched', 'accepted', 'unknown')
++            AND ((d.state IN ('pending', 'dispatched', 'accepted', 'unknown')
++                    AND COALESCE(d.dispatched_at, c.created_at) >= ?)
+@@ -203 +208 @@
+-            (context.key, exclude_contact_id, cutoff))[0]
++            (context.key, exclude_contact_id, cutoff, cutoff))[0]
+diff --git a/companion_v2/proactive/interest_sources.py b/companion_v2/proactive/interest_sources.py
+new file mode 100644
+--- /dev/null
++++ b/companion_v2/proactive/interest_sources.py
+@@ -0,0 +1,91 @@
++"""Public conservation reading for Jiangfeng's existing private contact slots."""
++
++from companion_v2.execution.models import digest, encode_prompt, require, stamp
++from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
++from companion_v2.sources.models import SourceRecord
++
++from .budget import local_day_start
++from .contact_models import ContactIntent
++from .models import EvidenceSnapshot, Thought, ThoughtKind
++
++
++SOURCE_OWNER = "proactive.public_interest"
++ROLE_ID = "role-review-example"
++ARTICLES = (
++    (
++        "旧银版照片里的字为什么会反过来",
++        "美国国会图书馆",
++        "https://www.loc.gov/pictures/collection/dag/medium.html",
++        "银版摄影直接在镀银铜板上成像，没有底片。没有装上校正用的镜子或棱镜时，成像会左右反转。",
++    ),
++    (
++        "旧玻璃底片上留着指纹",
++        "美国国家档案馆",
++        "https://unwritten-record.blogs.archives.gov/2021/07/27/visual-cues-and-clues-cracking-the-code-of-glass-negatives/",
++        "档案馆展示了一块受损的玻璃底片，乳剂层破损，右上角还留着两枚指纹。文章用这样的痕迹帮助辨认网上数字化的玻璃底片。",
++    ),
++    (
++        "一张旧婚书上卷到旁边的薄纸",
++        "美国国会图书馆",
++        "https://www.loc.gov/preservation/conservators/ketubbah/treatment.html",
++        "修复一件1936年的婚书时，馆员发现一处看似缺损的地方其实是一层极薄的原纸，翻折后黏在旁边。修复时把那层纸一点点松开，放回原处。",
++    ),
++    (
++        "旧照片用角贴固定",
++        "美国国家档案馆",
++        "https://www.archives.gov/preservation/family-archives/storing",
++        "档案馆的家庭档案指南展示了纸质和塑料角贴。用角贴把照片固定在相册里，可以让黏胶留在相册页上，避开照片本身。",
++    ),
++)
++
++
++VIDEO_PREFIX = "public-interest-video-"
++VIDEO_LOOKUP = "public-interest-video-lookup"
++
++
++def used_interests(contacts, context):
++    return contacts.runtime.read_all("""SELECT created_at, json_extract(record_json, '$.thought_id') AS thought,
++        json_extract(record_json, '$.decision') AS decision
++        FROM proactive_contacts WHERE origin_key = ?
++        AND json_extract(record_json, '$.thought_id') LIKE 'public-interest-%'""", (context.key,))
++
++
++def interest_intent(contacts, context, preferences, opportunity, at, *, search_video=False, video=None):
++    if (context.scope.kind is not ScopeKind.PRIVATE or context.role_binding.role.subject_id != ROLE_ID
++            or preferences.reason("chat") or opportunity.is_expired_at(at)):
++        return None
++
++    used = used_interests(contacts, context)
++    today = stamp(local_day_start(at, preferences.values["quiet_timezone"]))
++    today_contacts = [row for row in used if row["created_at"] >= today
++                      and row["decision"] in ("send", "judge_pending")]
++    seen = {row["thought"] for row in used}
++    if search_video or video is not None:
++        if any(row["thought"].startswith(VIDEO_PREFIX) for row in today_contacts):
++            return None
++        if search_video:
++            return ContactIntent("chat", Thought(VIDEO_LOOKUP, opportunity, ThoughtKind.CONVERSATION,
++                VIDEO_LOOKUP, EvidenceSnapshot(context.scope, at), 1.0))
++        thought_id = VIDEO_PREFIX + digest(video["url"])
++        if thought_id not in seen:
++            return _material(contacts, context, opportunity, at, thought_id, video)
++        return None
++    if today_contacts:
++        return None
++    for title, publisher, url, summary in sorted(ARTICLES, key=lambda row: digest([opportunity.opportunity_id, row[2]])):
++        thought_id = "public-interest-" + digest(url)
++        if thought_id not in seen:
++            return _material(contacts, context, opportunity, at, thought_id,
++                             {"title": title, "publisher": publisher, "url": url, "summary": summary})
++    return None
++
++
++def _material(contacts, context, opportunity, at, thought_id, document):
++    payload = encode_prompt(document)
++    identifier = "interest-source-" + digest([context.key, opportunity.opportunity_id, payload])
++    ref = SourceRef(identifier, SOURCE_OWNER, context.scope, VersionRef(identifier, 1), opportunity.opened_at)
++    with contacts.runtime.transaction():
++        require(contacts.sources.publish(
++            SourceRecord(ref, context.audience, digest(payload), payload), observed_at=at))
++    return ContactIntent("chat", Thought(thought_id, opportunity, ThoughtKind.CONVERSATION,
++        document["title"], EvidenceSnapshot(context.scope, at, (ref,)), 1.0))
+diff --git a/companion_v2/proactive/prompts.py b/companion_v2/proactive/prompts.py
+--- a/companion_v2/proactive/prompts.py
++++ b/companion_v2/proactive/prompts.py
+@@ -22,0 +23 @@
++from .interest_sources import SOURCE_OWNER as PUBLIC_INTEREST_OWNER
+@@ -395 +396,5 @@
+-    weather = job.automatic_origin and any(key in job.automatic_origin for key in (
++    public_interest = any(record.reference.owner == PUBLIC_INTEREST_OWNER for record in records)
++    if public_interest:
++        history, last_reply, memory, dialogue = (), None, (), ()
++    automatic_origin = job.automatic_origin or {}
++    weather = any(key in automatic_origin for key in (
+@@ -409,0 +415,4 @@
++    independent_chat = (job.intent.purpose == "chat" and automatic_origin
++                        and "burst_event" not in automatic_origin)
++    if independent_chat:
++        history = tuple(item for item in history if item.get("owner") != GROUP)
+@@ -415,4 +424,5 @@
+-    if role_state is not None and not administrator_test:
+-        contact_intent["role_state"] = role_state
+-    if recent_life is not None and not administrator_test:
+-        contact_intent["recent_life"] = recent_life
++    if not administrator_test and not independent_chat:
++        if role_state is not None:
++            contact_intent["role_state"] = role_state
++        if recent_life is not None:
++            contact_intent["recent_life"] = recent_life
+@@ -445 +455 @@
+-    origin = job.automatic_origin or getattr(job, "diagnostic_origin", None) or {}
++    origin = automatic_origin or getattr(job, "diagnostic_origin", None) or {}
+@@ -446,0 +457,2 @@
++    if public_interest:
++        origin = {key: value for key, value in origin.items() if key != "journal_event"}
+diff --git a/companion_v2/proactive/scheduling.py b/companion_v2/proactive/scheduling.py
+--- a/companion_v2/proactive/scheduling.py
++++ b/companion_v2/proactive/scheduling.py
+@@ -32,0 +33,2 @@
++from .interest_sources import VIDEO_LOOKUP, VIDEO_PREFIX, interest_intent, used_interests
++from .budget import local_day_start
+@@ -122,0 +125,2 @@
++        self.search_interest_videos = None
++        self._interest_search_misses = {}
+@@ -567,0 +572,4 @@
++        last_delivered_at = last_contact["delivered_at"] if last_contact is not None else None
++        routine_share_recent = (last_delivered_at is not None
++                                and last_contact["purpose"] in ("greeting", "life")
++                                and at < last_delivered_at + base_interval)
+@@ -569 +577,2 @@
+-            candidate, more = self.events.select(context, preferences, at)
++            candidate, more = self.events.select(context, preferences, at,
++                purpose="creation" if routine_share_recent else None)
+@@ -579 +588 @@
+-        if hour_allowed and self.journal_events is not None:
++        if hour_allowed and not routine_share_recent and self.journal_events is not None:
+@@ -585,0 +595,3 @@
++                interest = self._interest_intent(context, preferences, opportunity, at)
++                if interest is not None:
++                    intents = (interest,)
+@@ -721,0 +734,3 @@
++        interest = self._interest_intent(context, preferences, opportunity, at)
++        if interest is not None:
++            return context, opportunity, (interest,), batch["role_instruction"], origin
+@@ -749,0 +765,9 @@
++
++    def _interest_intent(self, context, preferences, opportunity, at):
++        if self.search_interest_videos is not None:
++            day = local_day_start(at, preferences.values["quiet_timezone"])
++            if self._interest_search_misses.get(context.key) != day:
++                intent = interest_intent(self.contacts, context, preferences, opportunity, at, search_video=True)
++                if intent is not None:
++                    return intent
++        return interest_intent(self.contacts, context, preferences, opportunity, at)
+@@ -1359,0 +1384,14 @@
++            if intents and intents[0].thought.thought_id == VIDEO_LOOKUP:
++                seen = {row["thought"].removeprefix(VIDEO_PREFIX)
++                        for row in used_interests(self.contacts, context) if row["thought"].startswith(VIDEO_PREFIX)}
++                video = await self.search_interest_videos(opportunity.opportunity_id, seen)
++                at = self.tasks.now()
++                preferences = require(self.contacts.preferences.read(context, observed_at=at))
++                intent = interest_intent(self.contacts, context, preferences, opportunity, at, video=video)
++                if video is None or intent is None:
++                    self._interest_search_misses[context.key] = local_day_start(at, preferences.values["quiet_timezone"])
++                if intent is None:
++                    return self._record_worker_result(context, origin,
++                        Outcome.failed("contact_video_material_unavailable", "no relevant public video description"),
++                        purpose=purpose, failure_stage="source_preparation")
++                intents = (intent,)
+diff --git a/companion_v2/proactive/service.py b/companion_v2/proactive/service.py
+--- a/companion_v2/proactive/service.py
++++ b/companion_v2/proactive/service.py
+@@ -47,0 +48 @@
++from .interest_sources import SOURCE_OWNER as PUBLIC_INTEREST_OWNER
+@@ -209 +210 @@
+-        if self.memory_context is None:
++        if self.memory_context is None or any(record.reference.owner == PUBLIC_INTEREST_OWNER for record in records):
+@@ -661 +662,3 @@
+-            two_stage = initial_preferences.values["generation_mode"] == "two_stage"
++            public_interest = any(ref.owner == PUBLIC_INTEREST_OWNER for intent in intents
++                                  for ref in intent.thought.evidence.sources)
++            two_stage = initial_preferences.values["generation_mode"] == "two_stage" and not public_interest
+@@ -1566 +1569,2 @@
+-        if not values["enable_llm_proactive_persona_judge"]:
++        if (not values["enable_llm_proactive_persona_judge"]
++                or any(ref.owner == PUBLIC_INTEREST_OWNER for ref in job.intent.thought.evidence.sources)):
+diff --git a/companion_v2/role_work/state/service.py b/companion_v2/role_work/state/service.py
+--- a/companion_v2/role_work/state/service.py
++++ b/companion_v2/role_work/state/service.py
+@@ -259 +259 @@
+-        sleep = self.body_clock.read(context)
++        sleep = self.body_clock.read(context, now=cycle_at or at)
+diff --git a/companion_v2/storage/native_conversation_schema.py b/companion_v2/storage/native_conversation_schema.py
+--- a/companion_v2/storage/native_conversation_schema.py
++++ b/companion_v2/storage/native_conversation_schema.py
+@@ -10,0 +11,3 @@
++    """CREATE TABLE IF NOT EXISTS memory_numbered_reminder_turns (
++        turn_id TEXT PRIMARY KEY, fact_key TEXT NOT NULL
++    )""",
+diff --git a/main.py b/main.py
+--- a/main.py
++++ b/main.py
+@@ -1145,0 +1146 @@
++            prepared["sleep_status_reply"] = False
+@@ -1232,0 +1234,8 @@
++        from companion_v2.conversation.short_reply_anchor import short_reply_candidate
++        from .astrbot_host.core_reply_reminders import asks_for_remembered_pickup
++        from companion_v2.memory.numbered_reminders import request_intent
++        text = prepared.get("text") or ""
++        if (prepared.get("sleep_status_reply") or channel == "private"
++                and len(prepared.get("debounced_inputs", ())) <= 1
++                and (short_reply_candidate(text) or asks_for_remembered_pickup(text) or request_intent(text))):
++            event.set_extra("enable_streaming", False)
+@@ -1321 +1330 @@
+-        snapshot = application.configuration.read(context.actor, target=target,
++        read = application.configuration.read(context.actor, target=target,
+@@ -1323,2 +1332,3 @@
+-        if not snapshot.is_success:
+-            return
++        if not read.is_success:
++            return
++        snapshot = read.unwrap()
+@@ -1658 +1668,3 @@
+-        observe_core_tool_dispatch_begin(event, run_context)
++        dispatch = observe_core_tool_dispatch_begin(event, run_context)
++        from .astrbot_host.core_reply_proactive_history import attach_proactive_reply_history
++        attach_proactive_reply_history(event, run_context, dispatch)
+@@ -1822 +1834,2 @@
+-        from .astrbot_host.core_reply_cleanup import clean_reply_text
++        from .astrbot_host.core_reply_cleanup import clean_reply_text, ground_short_reply_response, ground_sleep_response
++        from .astrbot_host.core_reply_model_history import without_trailing_status
+@@ -1827,2 +1840,12 @@
+-            if removed:
+-                logger.info("[CompanionV2] 回复自重复清理 removed=%s", removed)
++            before_status_cleanup = cleaned
++            state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
++            prepared = state.get("prepared") if isinstance(state, dict) else None
++            if (cleaned and isinstance(prepared, dict) and prepared.get("native_input") is not None
++                    and not state.get("_proactive_reply") and not getattr(response, "tools_call_name", None)):
++                cleaned = without_trailing_status(cleaned, prepared)
++            removed_status = cleaned != before_status_cleanup
++            if removed or removed_status:
++                if removed:
++                    logger.info("[CompanionV2] 回复自重复清理 removed=%s", removed)
++                if removed_status:
++                    logger.info("[CompanionV2] 私聊回复移除无关近况尾句 turn_id=%s", prepared["turn_id"])
+@@ -1832 +1855,4 @@
+-                        part.text, _ = clean_reply_text(part.text)
++                        part.text = cleaned if part.text == text else clean_reply_text(part.text)[0]
++            ground_sleep_response(response, prepared)
++            if isinstance(prepared, dict) and state.get("_short_reply_anchor"):
++                ground_short_reply_response(response, state["_short_reply_anchor"], prepared["turn_id"])
